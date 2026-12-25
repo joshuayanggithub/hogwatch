@@ -37,6 +37,21 @@ You can change the numbers in Settings. A project can have its own rules in a fi
 - **Click a job** for the reason, the rule, the state of both computers at that time, and the output. You can pause, continue or cancel it.
 - **Where would a command go?** Type a command to see the answer. Nothing is started.
 
+## Claude Code: a trial that only shows messages
+
+A coding agent does not know about the queue. The hook `claude/hogwatch.sh` looks at each Bash command after it ends. If it took 20 seconds or more and the router would send it to a queue, you see one line, for example:
+
+> Hogwatch trial: npm run build took 64 s on the Mac. With the job router it would go to Desktop CPU, because web builds and tests run on the desktop. Nothing was changed.
+
+- The hook stops nothing and changes nothing, and it tells the agent nothing. The Jobs view lists what it found in the last 7 days.
+- Fast commands cost about 0.02 s. Web builds and Xcode builds in the background count too, without a time.
+- To use it, add this to `~/.claude/settings.json`, and the same under `PostToolUseFailure`. `./deploy.sh` copies the script.
+
+```json
+{"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [
+  {"type": "command", "command": "sh \"$HOME/.claude/hooks/hogwatch.sh\"", "timeout": 10}]}]}}
+```
+
 ## Good to know
 
 - **Waiting:** a job waits 10 minutes at most for free memory or CPU, then it runs. A job for the GPU waits until there is enough GPU memory.

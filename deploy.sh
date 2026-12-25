@@ -22,6 +22,7 @@ for f in hogwatch hogwatch-run; do
   chmod 755 "$HOME/.local/bin/$f.new"
   mv "$HOME/.local/bin/$f.new" "$HOME/.local/bin/$f"
 done
+if [ -d "$HOME/.claude/hooks" ]; then cp claude/hogwatch.sh "$HOME/.claude/hooks/"; fi   # see docs/jobs.md
 # the saved data holds command lines: only this user may read it
 chmod 600 "$HOME/Library/Logs/hogwatch/"*.json "$HOME/Library/Logs/hogwatch/alerts.log" 2>/dev/null || true
 launchctl kickstart -k "gui/$(id -u)/com.joshuayang.hogwatch"

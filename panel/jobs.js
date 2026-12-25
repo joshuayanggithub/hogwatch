@@ -80,10 +80,20 @@ function drawJobs() {
     + `<div class="rules">${jobs.rules.map(([q, words, why]) => `<div class="rule"><span class="chip to">→ ${QUEUE[q]}</span><span><b>${esc(words)}</b><br><span class="lab">${esc(capital(why))}</span></span></div>`).join('')}</div><button class="more flat" data-app-do="rules">Change the rules</button></section>`
     + `<section><div class="kv"><b>Finished</b><span class="lab">${over.length ? 'click for the reason and the output' : ''}</span></div>${over.slice(0, full.has('jobs') ? 40 : 8).map(j =>
       `<button class="old" data-job="${j.id}" aria-expanded="${j.id === picked}"><span class="name">${esc(j.name)} <span class="lab">${esc(j.project)}</span></span><span class="chip">${QUEUE[j.queue]}</span>${jobState(j)}<span class="lab r">${j.ended && j.started ? long(j.ended - j.started) : when(j.t)}</span></button>` + (one === j ? jobDetails(j) : '')).join('') || '<div class="lab">None yet</div>'}`
-    + `${over.length > 8 && !full.has('jobs') ? `<button class="more flat" data-jobs-all="1">${over.length - 8} more</button>` : ''}</section></div>`;
+    + `${over.length > 8 && !full.has('jobs') ? `<button class="more flat" data-jobs-all="1">${over.length - 8} more</button>` : ''}${trial()}</section></div>`;
   $('ask').value = typed; $('answer').innerHTML = answer; if (focus) $('ask').focus();
   if ($('log')) $('log').scrollTop = $('log').scrollHeight;
   drawLines();
+}
+
+// The trial of the Claude Code hook: slow commands that did not use the queue.
+function trial() {
+  const list = jobs.hints || [], day = list.filter(h => Date.now() / 1000 - h.t < 86400), time = sum(day, h => h.seconds || 0);
+  if (!list.length) return '';
+  const show = list.slice(0, full.has('hints') ? 60 : 6);
+  return `<section><div class="kv"><b>Claude ran these without the queue</b><span class="lab">24 h: ${day.length}, ${long(time)}</span></div><div class="lab">Slow commands, and where the router would send them. This is a trial: nothing was changed.</div>`
+    + show.map(h => `<div class="old" title="${esc(capital(h.reason))}"><span class="name">${esc(h.name)} <span class="lab">${esc(h.project)}</span></span><span class="chip to">→ ${h.queue === 'mac' ? 'Mac queue' : QUEUE[h.queue]}</span><span class="lab">${when(h.t)}</span><span class="lab r">${h.seconds == null ? '' : long(h.seconds)}</span></div>`).join('')
+    + (list.length > show.length ? `<button class="more flat" data-hints-all="1">${list.length - show.length} more</button>` : '') + '</section>';
 }
 
 function tick() { document.querySelectorAll('#jobs [data-since]').forEach(e => { e.textContent = long(Date.now() / 1000 - e.dataset.since); }); }
@@ -104,7 +114,8 @@ function drawLines() {
 $('jobs').addEventListener('click', async e => {
   const b = e.target.closest('button');
   if (!b) return;
-  if (b.dataset.jobsAll) { full.add('jobs'); return drawJobs(); }
+  if (b.dataset.hintsAll) { full.add('hints'); jobsAt = ''; return drawJobs(); }
+  if (b.dataset.jobsAll) { jobsAt = ''; full.add('jobs'); return drawJobs(); }
   if (b.dataset.job) { picked = picked === b.dataset.job ? null : b.dataset.job; logOf = null; return drawJobs(); }
   if (b.dataset.jobdo === 'log') { if (logOf === b.dataset.id) logOf = null; else { logText = ''; loadLog(b.dataset.id); } return drawJobs(); }
   if (!b.dataset.jobdo) return;
