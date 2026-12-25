@@ -1,0 +1,13 @@
+[Unit]
+Description=Hogwatch agent (Beszel): sends this computer's numbers to the hub
+After=hogwatch-hub.service
+
+[Service]
+EnvironmentFile=%h/.config/hogwatch/agent.env
+ExecStart=%h/.local/share/hogwatch/bin/beszel-agent
+Restart=always
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

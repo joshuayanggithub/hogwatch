@@ -1,0 +1,12 @@
+[Unit]
+Description=Hogwatch hub (Beszel): history and machine alerts, localhost only; Tailscale serve gives remote access
+
+[Service]
+EnvironmentFile=%h/.config/hogwatch/hub.env
+ExecStart=%h/.local/share/hogwatch/bin/beszel serve --http 127.0.0.1:8090 --dir %h/.local/share/hogwatch/hub
+Restart=always
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

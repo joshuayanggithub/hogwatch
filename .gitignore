@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.bak
+# secrets: never in git
+password
+panel-key
+token-*
+*.pub
+*.env
+glances.conf

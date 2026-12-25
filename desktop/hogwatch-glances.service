@@ -1,0 +1,12 @@
+[Unit]
+Description=Hogwatch process data (Glances), localhost only; Tailscale serve gives remote access
+
+[Service]
+ExecStart=%h/.local/share/hogwatch/bin/glances -s -C %h/.config/hogwatch/glances.conf
+Restart=always
+RestartSec=10
+Nice=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

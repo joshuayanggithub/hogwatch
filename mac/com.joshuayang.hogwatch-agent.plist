@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>DATA_DIR</key>
+		<string>/opt/homebrew/var/lib/beszel-agent</string>
+		<key>DISABLE_SSH</key>
+		<string>true</string>
+		<key>HUB_URL</key>
+		<string>@HISTORY@</string>
+		<key>KEY_FILE</key>
+		<string>@HOME@/.config/hogwatch/hub-key.pub</string>
+		<key>PACKAGE_UPDATES_INTERVAL</key>
+		<string>0</string>
+		<key>TOKEN_FILE</key>
+		<string>@HOME@/.config/hogwatch/token-mac</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.joshuayang.hogwatch-agent</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/opt/beszel-agent/bin/beszel-agent</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>@HOME@/Library/Logs/hogwatch/agent.log</string>
+	<key>StandardOutPath</key>
+	<string>@HOME@/Library/Logs/hogwatch/agent.log</string>
+</dict>
+</plist>

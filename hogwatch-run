@@ -1,0 +1,700 @@
+#!/opt/homebrew/bin/python3 -I
+"""Run a heavy command on the best computer, in a queue (Pueue).
+
+  hogwatch run [options] -- <command>   run it, show its output, return its exit code
+      --why            only say where it would run, and why
+      --on mac|desktop|gpu   choose the queue yourself
+      --gpu            it needs the NVIDIA GPU      --vram GB   and this much free GPU memory
+      --get PATH       copy this result back (in the project folder; can be repeated)
+      --name TEXT      a name for the job           --root DIR  project folder to copy
+      --now            do not wait for free memory or CPU (the job limit still applies)
+      --detach         do not wait for the end
+  hogwatch jobs [--json]                the jobs of the last days, with the reasons
+  hogwatch job ID [log|cancel|pause|resume|mac]
+                       details, output, stop, or move a waiting job to the Mac
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+IS_MAC = sys.platform == "darwin"
+STATE = HOME + ("/Library/Logs/hogwatch" if IS_MAC else "/.local/state/hogwatch")
+try:                                     # names of your computers, see README.md
+    with open(HOME + "/.config/hogwatch/site.json") as f:
+        SITE = json.load(f)
+except (OSError, ValueError):
+    SITE = {}
+BIG = SITE.get("big_disk", "/var/tmp")   # large disk of the desktop, for the job folders
+JOBS = STATE + "/jobs" if IS_MAC else BIG + "/hogwatch-jobs"
+CONFIG = HOME + "/.config/hogwatch"
+DESKTOP = os.environ.get("HOGWATCH_DESKTOP") or SITE.get("desktop", "desktop")   # another name: for tests
+SELF = HOME + "/.local/bin/hogwatch-run"
+FAR = ".local/bin/hogwatch-run"          # the same program on the desktop
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15",
+       "-o", "ServerAliveCountMax=3"]
+PUEUE = "/opt/homebrew/bin/pueue" if IS_MAC else HOME + "/.local/bin/pueue"
+QUEUES = {"mac": "Mac", "cpu": "Desktop CPU", "gpu": "Desktop GPU"}
+MAX_WAIT = 600                           # a job waits this long for memory or CPU, then runs
+MAX_RESULT = 10**9                       # a larger result is not copied to the Mac
+MAX_PROJECT = 2 * 10**9                  # a larger project is not copied to the desktop
+KEEP_WORK, KEEP = 3 * 86400, 30 * 86400  # job folders, job history
+NEVER = [".env", ".env.*", "*.pem", "*.key", "*.p8", "*.p12", "id_rsa*", "id_ed25519*", ".netrc",
+         ".npmrc", ".pypirc", "credentials*.json", "service-account*.json", ".aws", ".ssh", ".gnupg"]
+LEAVE = [".git", "node_modules", ".venv", "venv", "__pycache__", ".DS_Store", "DerivedData",
+         ".build", ".next", ".turbo", ".pytest_cache", ".mypy_cache"]
+
+
+# ---- the decision ------------------------------------------------------------------
+
+def parse_rules(text):
+    rules, extra = [], {"setup": [], "copy": []}
+    for line in text.splitlines():
+        part = [x.strip() for x in line.split("|", 2)]
+        if line.lstrip().startswith("#") or len(part) < 2:
+            continue
+        if part[0] in extra:             # the rest of the line, also with a "|" in it
+            extra[part[0]].append(line.split("|", 1)[1].strip())
+        elif part[0] in ("mac", "cpu", "gpu", "here"):
+            for words in part[1].split(","):
+                if words.split():
+                    rules.append((part[0], words.split(), part[2] if len(part) > 2 else "a rule"))
+    return rules, extra
+
+
+def commands(text):
+    """The simple commands in a shell line, without what stands before the program."""
+    out = []
+    for piece in re.split(r"&&|\|\||[;|\n&()]", text):
+        try:
+            words = shlex.split(piece)
+        except ValueError:
+            words = piece.split()
+        while words:
+            w = os.path.basename(words[0])
+            if re.match(r"\w+=", words[0]) or w in ("sudo", "time", "nohup", "env", "exec", "command", "caffeinate"):
+                words = words[1:]
+            elif w in ("nice", "taskpolicy", "timeout"):
+                words = words[1:]
+                while words and re.match(r"-|\d", words[0]):
+                    words = words[1:]
+            else:
+                break
+        if words:
+            out.append([os.path.basename(words[0])] + words[1:])
+    return out
+
+
+def outside(text, root):
+    """The first path in the command that is not in the project folder."""
+    for m in re.finditer(r"(?<![\w.$}/:-])(?:~|\$HOME|\$\{HOME\}|/(?:Users|private|tmp|var|Volumes|Applications|Library|opt))"
+                         r"(?:/[^\s'\";:)&|]*)?|(?<![\w/])\.\./[^\s'\";:)&|]*", text):
+        path = re.sub(r"^(~|\$HOME|\$\{HOME\})", HOME, m.group())
+        if path.startswith("../") or not (path + "/").startswith(root + "/"):
+            return m.group()
+    return None
+
+
+def decide(text, root, rules, gpu=False, on=None):
+    """Return (queue, rule, reason, why not the other computer)."""
+    found = [(q, " ".join(w), why) for c in commands(text) for q, w, why in rules if c[:len(w)] == w]
+    apple = next((f for f in found if f[0] == "mac"), None)
+    if on:
+        q = {"mac": "mac", "desktop": "cpu", "gpu": "gpu"}[on]
+        return q, "--on " + on, "you chose this computer", "You chose the computer yourself."
+    if gpu:
+        return "gpu", "--gpu", "it needs the NVIDIA GPU", "The Mac has no NVIDIA GPU."
+    if apple:
+        return "mac", apple[1], apple[2], "The desktop has Linux, so it cannot run this."
+    if not found:
+        return "here", "", "no rule knows this command", ""
+    q, rule, why = found[0]
+    if q == "here":
+        return q, rule, why, ""
+    path = outside(text, root)
+    if path:
+        if q == "gpu":
+            return q, rule, why, f"The Mac has no NVIDIA GPU. Attention: {path} is not in the project."
+        return "mac", rule, f"it uses {path}, which is not in the project folder", \
+            "The desktop gets only the project folder, so it does not have this file."
+    return q, rule, why, ("The Mac has no NVIDIA GPU." if q == "gpu" else
+                          "The Mac keeps its power for Xcode, your apps and the agents.")
+
+
+# ---- small helpers -----------------------------------------------------------------
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write(path, data):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def folder(ident):
+    if not re.fullmatch(r"[0-9]{6}-[0-9a-f]{4}", ident):
+        sys.exit("This is not a job number.")
+    return os.path.join(JOBS, ident)
+
+
+def far(*args, **more):
+    """Run this program on the desktop."""
+    return subprocess.run(SSH + [DESKTOP, FAR + " " + shlex.join(args)], **more)
+
+
+def say(text):
+    print("hogwatch: " + text, file=sys.stderr, flush=True)
+
+
+def seen(name):
+    d = read(f"{STATE}/{name}") or {}
+    if not d:
+        return None
+    gpu = d.get("gpu") or {}
+    return {"t": d.get("t"), "cpu": round(d.get("cpu") or 0), "free": round(d.get("free") or 0),
+            "swap": round((d.get("swap") or {}).get("used", 0)),
+            "gpu_free": round(gpu["total"] - gpu["mem"]) if gpu.get("total") else None}
+
+
+def project(root):
+    return os.path.basename(root) + "-" + hashlib.sha256(root.encode()).hexdigest()[:8]
+
+
+def who():
+    if os.environ.get("CLAUDECODE"):
+        return "Claude"
+    return "Codex" if any(k.startswith("CODEX_") for k in os.environ) else "You"
+
+
+def hide(text):
+    """The command without passwords, for lists and pictures."""
+    text = re.sub(r"(?i)((?:token|secret|passw\w*|api[-_]?key|auth\w*|bearer)[=: ]+)\S+", r"\1…", text)
+    return re.sub(r"(://[^/\s:]+:)[^@\s]+@", r"\1…@", text)
+
+
+# ---- on the computer that runs the job ----------------------------------------------
+
+def pueue_tasks():
+    r = subprocess.run([PUEUE, "status", "--json"], capture_output=True, text=True)
+    return json.loads(r.stdout)["tasks"] if r.returncode == 0 else {}
+
+
+def clean():
+    """Remove old folders that this program made."""
+    now = time.time()
+    for ident in os.listdir(JOBS):
+        if not re.fullmatch(r"[0-9]{6}-[0-9a-f]{4}", ident):
+            continue
+        path = os.path.join(JOBS, ident)
+        end = read(path + "/end.json")
+        if end and now - end["t"] > KEEP:
+            shutil.rmtree(path, ignore_errors=True)
+        elif end and now - end["t"] > KEEP_WORK:
+            shutil.rmtree(path + "/work", ignore_errors=True)
+
+
+def start(job):
+    """Put a job in the Pueue queue of this computer."""
+    path = folder(job["id"])
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    clean()
+    if job.get("mirror"):                # a copy for this job alone
+        subprocess.run(["cp", "-a", os.path.join(JOBS, "_projects", job["mirror"]), path + "/work"], check=True)
+        job["root"] = path + "/work"
+        job["run"] = job["cmd"].replace(job["from"], job["root"])
+    write(path + "/job.json", job)
+    r = subprocess.run([PUEUE, "add", "--print-task-id", "-g", job["queue"], "-l", job["name"][:60],
+                        "-w", path, "--", f"{shlex.quote(SELF)} _work {job['id']}"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("Pueue did not take the job: " + r.stderr.strip())
+    if IS_MAC:                           # Pueue saves the environment: only this user may read it
+        os.chmod(HOME + "/Library/Application Support/pueue", 0o700)
+    else:
+        os.chmod(HOME + "/.local/share/pueue", 0o700)
+    job["pueue"] = int(r.stdout)
+    write(path + "/job.json", job)
+    return job["pueue"]
+
+
+def busy(job):
+    """Why the job must wait now, or None. The second value: it may run after MAX_WAIT."""
+    if job["queue"] == "gpu":
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True)
+        need = job.get("vram") or 4
+        if r.returncode == 0 and int(r.stdout.split()[0]) < need * 1024:
+            return f"the GPU has {int(r.stdout.split()[0]) / 1024:.0f} GB free, and it needs {need:g} GB", False
+    if IS_MAC:
+        d = seen("now.json")
+        if d and time.time() - d["t"] < 300 and d["free"] < 15:
+            return f"the Mac has only {d['free']}% memory free", True
+        return None, True
+    with open("/proc/meminfo") as f:
+        free = next(int(x.split()[1]) for x in f if x.startswith("MemAvailable")) / 1024**2
+    if free < 8:
+        return f"the desktop has only {free:.0f} GB memory free", True
+    load = os.getloadavg()[0]
+    if load > 1.5 * os.cpu_count():
+        return "other programs use the full CPU of the desktop. It waits 10 minutes at most", True
+    return None, True
+
+
+def work(ident):
+    """Pueue starts this: wait until the computer has space, then run the command."""
+    path = folder(ident)
+    job = read(path + "/job.json")
+    first = time.time()
+    while True:
+        why, limit = busy(job)
+        if not why or (limit and (job.get("hurry") or time.time() - first > MAX_WAIT)):
+            break
+        write(path + "/wait.json", {"why": why})
+        time.sleep(10)
+    write(path + "/start.json", {"t": time.time(), "waited": round(time.time() - first), "load": why})
+    env = dict(os.environ)
+    if not IS_MAC:
+        env["PATH"] = ":".join(HOME + x for x in ("/miniconda3/bin", "/.local/bin", "/.cargo/bin")) + ":" + env.get("PATH", "")
+    env["HOGWATCH_JOB"] = ident
+    text = job.get("run") or job["cmd"]
+    steps = [] if IS_MAC else job.get("setup", [])
+    text = "\n".join([f"{{ {s}\n}} || exit" for s in steps] + [f"cd {shlex.quote(job['sub'])} || exit", text])
+    before = ["/usr/sbin/taskpolicy", "-b", "/usr/bin/nice", "-n", "10"] if IS_MAC else []
+    with open(path + "/log", "ab") as log:
+        code = subprocess.run(before + ["bash", "-c", text], cwd=job["root"], env=env,
+                              stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT).returncode
+    code = 128 - code if code < 0 else code
+    write(path + "/end.json", {"t": time.time(), "code": code})
+    sys.exit(code)
+
+
+def state(ident, tasks):
+    """All that is known about one job."""
+    path = folder(ident)
+    job = read(path + "/job.json")
+    if not job:
+        return None
+    begin, end, wait = (read(f"{path}/{x}.json") for x in ("start", "end", "wait"))
+    status = (tasks.get(str(job.get("pueue"))) or {}).get("status") or {}
+    word, info = next(iter(status.items())) if isinstance(status, dict) and status else (str(status or ""), {})
+    job["started"] = begin and begin["t"]
+    if end and end.get("cancelled"):
+        job.update(state="cancelled", now="", ended=end["t"], code=130)
+    elif end:
+        job.update(ended=end["t"], code=end["code"], state="done" if end["code"] == 0 else "failed", now="")
+    elif word == "Done" or (not word and job.get("pueue") is not None):
+        job.update(state="cancelled", now="", ended=os.path.getmtime(path))
+    elif word == "Paused":
+        job.update(state="paused", now="you paused it")
+    elif begin:
+        job.update(state="running", now="")
+    elif word == "Running":
+        job.update(state="waiting", now=(wait or {}).get("why", "it starts now"))
+    elif job.get("pueue") is not None:
+        n = sum(t["group"] == job["queue"] and "Running" in t["status"] for t in tasks.values())
+        job.update(state="waiting", now=f"{QUEUES[job['queue']]} already runs {n} job{'s' * (n != 1)}" if n else "it starts now")
+    else:
+        job.update(state="waiting", now=job.get("now") or "it is copied to the desktop")
+    return job
+
+
+def states():
+    if not os.path.isdir(JOBS):
+        return []
+    tasks = pueue_tasks()
+    out = [state(i, tasks) for i in os.listdir(JOBS) if re.fullmatch(r"[0-9]{6}-[0-9a-f]{4}", i)]
+    return [j for j in out if j]
+
+
+def limits(queue=None, n=None):
+    """How many jobs each queue of this computer runs at the same time."""
+    if queue:
+        subprocess.run([PUEUE, "parallel", "-g", queue, str(n)], check=True, capture_output=True)
+    r = subprocess.run([PUEUE, "group", "--json"], capture_output=True, text=True)
+    all_ = json.loads(r.stdout) if r.returncode == 0 else {}
+    return {k: v["parallel_tasks"] for k, v in all_.items() if k in QUEUES}
+
+
+def watch(ident, at):
+    """Write the log from byte `at` until the job ends."""
+    path, last, told = folder(ident), 0, ""
+    while True:
+        over = os.path.exists(path + "/end.json")
+        if not over and time.time() - last > 5:
+            last = time.time()
+            job = state(ident, pueue_tasks())
+            over = job["state"] == "cancelled"
+            if job["state"] in ("waiting", "paused") and job["now"] != told and job["now"] != "it starts now":
+                told = job["now"]
+                say(f"{job['state']}: {told}")
+        try:
+            with open(path + "/log", "rb") as f:
+                f.seek(at)
+                while block := f.read(65536):
+                    at += len(block)
+                    sys.stdout.buffer.write(block)
+                sys.stdout.buffer.flush()
+        except FileNotFoundError:
+            pass
+        if over:
+            return
+        time.sleep(0.5)
+
+
+# ---- on the computer where the command was given --------------------------------------
+
+def online():
+    return subprocess.run(SSH + [DESKTOP, "true"], capture_output=True).returncode == 0
+
+
+def copy_project(job, extra):
+    """Copy the project to the desktop. Secrets and what the desktop makes itself stay here."""
+    root, place = job["from"], f"{DESKTOP}:{BIG}/hogwatch-jobs/_projects/{job['mirror']}/"
+    cmd = ["rsync", "-a", "--delete", "-e", shlex.join(SSH)]
+    cmd += ["--include=/" + x.lstrip("/") for x in extra["copy"]]
+    cmd += ["--exclude=" + x for x in NEVER + LEAVE] + ["--filter=:- .gitignore"]
+    known = f"{JOBS}/.copied-{job['mirror']}"
+    if not os.path.exists(known):        # the first time: is it a sensible size?
+        r = subprocess.run(cmd + ["-n", "--stats", root + "/", place], capture_output=True, text=True)
+        m = re.search(r"Total file size: ([\d,]+)", r.stdout)
+        if m and int(m.group(1).replace(",", "")) > MAX_PROJECT:
+            sys.exit(f"hogwatch: the project folder {root} has {int(m.group(1).replace(',', '')) / 1e9:.1f} GB. "
+                     "Use --root to copy a smaller folder, or --on mac.")
+    r = subprocess.run(cmd + [root + "/", place], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("hogwatch: the copy to the desktop failed: " + r.stderr.strip()[-400:])
+    open(known, "w").close()
+
+
+def fetch(job):
+    """Copy the results that were asked for back into the project."""
+    for path in job["get"]:
+        there = f"{BIG}/hogwatch-jobs/{job['id']}/work/{path}"
+        r = subprocess.run(SSH + [DESKTOP, "du -sb -- " + shlex.quote(there)], capture_output=True, text=True)
+        if r.returncode:
+            say(f"the job did not make {path}")
+            continue
+        size = int(r.stdout.split()[0])
+        if size > MAX_RESULT or shutil.disk_usage(job["from"]).free < size + 3 * 10**9:
+            say(f"{path} has {size / 1e9:.1f} GB, so it is not copied to the Mac. It stays 3 days at {DESKTOP}:{there}")
+            continue
+        r = subprocess.run(["rsync", "-aR", "-e", shlex.join(SSH),
+                            f"{DESKTOP}:{BIG}/hogwatch-jobs/{job['id']}/work/./{path}", job["from"] + "/"],
+                           capture_output=True, text=True)
+        say(f"copied {path} ({size / 1e6:.1f} MB)" if r.returncode == 0 else f"could not copy {path}: {r.stderr.strip()[-200:]}")
+
+
+def run_job(argv):
+    opt = {"get": [], "gpu": False, "why": False, "now": False, "detach": False, "on": None, "name": None, "root": None, "vram": None}
+    while argv and argv[0].startswith("--"):
+        a = argv.pop(0)
+        if a == "--":
+            break
+        k = a[2:]
+        if k in ("gpu", "why", "now", "detach"):
+            opt[k] = True
+        elif k == "get" and argv:
+            opt["get"].append(os.path.normpath(argv.pop(0)))
+        elif k in ("on", "name", "root", "vram") and argv:
+            opt[k] = argv.pop(0)
+        else:
+            sys.exit(f"Unknown option {a}\n{__doc__}")
+    if not argv:
+        sys.exit(__doc__)
+    if opt["on"] not in (None, "mac", "desktop", "gpu"):
+        sys.exit("Use --on mac, --on desktop or --on gpu.")
+    if any(p.startswith(("/", "..")) for p in opt["get"]):
+        sys.exit("Use paths in the project folder with --get.")
+    text = argv[0] if len(argv) == 1 else shlex.join(argv)
+    here = os.path.realpath(os.getcwd())
+    git = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    root = os.path.realpath(opt["root"] or (git.stdout.strip() if git.returncode == 0 else here))
+    if not (here + "/").startswith(root + "/"):
+        sys.exit("Start the command in the project folder.")
+    extra, rules = {"setup": [], "copy": []}, []
+    for path in (root + "/.hogwatch", CONFIG + "/rules.txt"):
+        if os.path.exists(path):
+            with open(path) as f:
+                more, x = parse_rules(f.read())
+            rules += more
+            if path.startswith(root + "/"):
+                extra = x
+    queue, rule, reason, other = decide(text, root, rules, opt["gpu"] or bool(opt["vram"]), opt["on"])
+    if queue in ("cpu", "gpu") and IS_MAC and (HOME + "/").startswith(root + "/"):
+        sys.exit("hogwatch: this folder is too large to copy. Start the command in a project folder.")
+    if queue == "mac" and not IS_MAC:
+        sys.exit(f"hogwatch: this must run on the Mac, because {reason}.")
+    say(f"{'This computer, at once' if queue == 'here' else QUEUES[queue]}: {reason}." + (f" {other}" if other else ""))
+    if opt["why"]:
+        return 0
+    if queue == "here":
+        os.execvp("bash", ["bash", "-c", text])
+    if opt["detach"]:
+        again = [SELF, "run"] + [x for x in sys.argv[2:sys.argv.index("--")] if x != "--detach"] + ["--", text] \
+            if "--" in sys.argv else [SELF, "run", "--", text]
+        subprocess.Popen(again, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        say("the job runs in the background. See: hogwatch jobs")
+        return 0
+    os.makedirs(JOBS, mode=0o700, exist_ok=True)
+    job = {"id": time.strftime("%m%d%H") + "-" + secrets.token_hex(2), "t": time.time(), "by": who(),
+           "name": opt["name"] or hide(text)[:60], "project": os.path.basename(root), "cmd": text, "queue": queue,
+           "rule": rule, "reason": reason, "other": other, "get": opt["get"], "vram": float(opt["vram"] or 0), "hurry": opt["now"],
+           "from": root, "root": root, "sub": os.path.relpath(here, root), "setup": extra["setup"],
+           "seen": {"mac": seen("now.json"), "desktop": seen(f"now-{DESKTOP.split('@')[-1]}.json")} if IS_MAC
+           else {"desktop": seen("now.json")}}
+    away = IS_MAC and queue != "mac"
+    mine = folder(job["id"])
+    if away:
+        os.makedirs(mine, mode=0o700)
+        write(mine + "/job.json", job)
+        asked = False
+        while not online():
+            if not asked:
+                asked = True
+                job["now"] = "the desktop is offline"
+                write(mine + "/job.json", job)
+                move = "" if queue == "gpu" else f" To run it on the Mac: hogwatch job {job['id']} mac"
+                say(f"job {job['id']} waits, because the desktop is offline.{move}")
+                subprocess.run(["osascript", "-e", "on run a", "-e", "display notification (item 1 of a) with title "
+                                "\"Hogwatch: the desktop is offline\"", "-e", "end run",
+                                f"{job['name']} waits.{move}"], capture_output=True)
+            for _ in range(10):
+                time.sleep(2)
+                if os.path.exists(mine + "/move"):
+                    break
+                if os.path.exists(mine + "/end.json"):
+                    say("cancelled")
+                    return 130
+            else:
+                continue
+            away, job["queue"] = False, "mac"
+            job.update(reason="you moved it, because the desktop was offline", rule="move to the Mac", now="")
+            break
+    if away:
+        job["now"] = ""
+        job["mirror"] = project(root)
+        with open(f"{JOBS}/.lock-{job['mirror']}", "w") as lock:   # one copy of a project at a time
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            far("_prepare", job["mirror"], check=True)
+            copy_project(job, extra)
+            r = far("_start", input=json.dumps(job), capture_output=True, text=True)
+        if r.returncode:
+            write(mine + "/end.json", {"t": time.time(), "code": 1})
+            sys.exit("hogwatch: " + (r.stderr.strip() or "the desktop did not take the job"))
+        job["far"] = True
+        write(mine + "/job.json", job)
+    else:
+        start(job)
+    say(f"job {job['id']} is in the queue {QUEUES[job['queue']]}")
+    try:
+        return follow(job, away)
+    except KeyboardInterrupt:
+        say(f"the job continues. Output: hogwatch job {job['id']} log. Stop: hogwatch job {job['id']} cancel")
+        return 130
+
+
+def follow(job, away):
+    if not away:
+        watch(job["id"], 0)
+        end = state(job["id"], pueue_tasks())
+    else:
+        at = 0
+        while True:                      # after a sleep of the Mac, go on at the same byte
+            p = subprocess.Popen(SSH + [DESKTOP, f"{FAR} _watch {job['id']} {at}"], stdout=subprocess.PIPE)
+            while block := p.stdout.read1(65536):
+                at += len(block)
+                sys.stdout.buffer.write(block)
+                sys.stdout.buffer.flush()
+            if p.wait() == 0:
+                r = far("_state", job["id"], capture_output=True, text=True)
+                if r.returncode == 0:
+                    end = json.loads(r.stdout)
+                    break
+            time.sleep(5)
+        write(folder(job["id"]) + "/job.json", {**end, "far": True, "root": job["root"]})
+        write(folder(job["id"]) + "/end.json", {"t": end["ended"], "code": end.get("code", 130),
+                                                       "cancelled": end["state"] == "cancelled"})
+        if job["get"]:
+            fetch(job)
+    if end["state"] == "cancelled":
+        say("the job was cancelled")
+        return 130
+    say(f"job {job['id']} ended with code {end['code']} after {end['ended'] - end['started']:.0f} seconds")
+    return end["code"]
+
+
+def all_jobs():
+    """Jobs of both computers. The desktop's own record wins over the copy on the Mac."""
+    jobs = {j["id"]: j for j in states()}
+    ok, places = True, limits()
+    if IS_MAC:
+        r = far("_states", capture_output=True, text=True)
+        ok = r.returncode == 0
+        there = json.loads(r.stdout) if ok else {"jobs": [], "limits": {}}
+        places.update(there["limits"])
+        for j in there["jobs"]:
+            jobs[j["id"]] = {**j, "far": True}
+        for j in jobs.values():
+            if not ok and j.get("far") and not read(folder(j["id"]) + "/end.json"):
+                j.update(state="unknown", now="the desktop is offline")
+    for j in jobs.values():
+        j["cmd"] = hide(j["cmd"])
+        j.pop("run", None)
+    return sorted(jobs.values(), key=lambda j: -j["t"]), ok, places
+
+
+def show_jobs(as_json):
+    jobs, ok, _ = all_jobs()
+    if as_json:
+        print(json.dumps({"jobs": jobs, "desktop": ok}))
+        return
+    if not ok:
+        print("The desktop is offline.")
+    for j in jobs[:30]:
+        print(f"{j['id']}  {j['state']:<9} {QUEUES[j['queue']]:<12} {j['by']:<7} {j['project'][:18]:<19}{j['name'][:50]}\n"
+              f"             {j['reason']}" + (f". Waits: {j['now']}" if j["now"] else ""))
+    if not jobs:
+        print("No jobs yet.")
+
+
+def panel():
+    """All that the Jobs view of the panel shows."""
+    jobs, ok, places = all_jobs()
+    active = [j for j in jobs if j["state"] in ("waiting", "running", "paused", "unknown")]
+    over = [j for j in jobs if j not in active][:40]
+    for j in active + over:              # only what the view needs
+        for k in ("from", "root", "sub", "setup", "mirror", "get", "vram", "hurry"):
+            j.pop(k, None)
+    return {"jobs": active + over, "desktop": ok, "limits": places, "rules": rules_list()}
+
+
+def rules_list():
+    """[[queue, "command, command", reason]] from rules.txt, one line for each reason."""
+    out = {}
+    try:
+        with open(CONFIG + "/rules.txt") as f:
+            for q, words, why in parse_rules(f.read())[0]:
+                out.setdefault((q, why), []).append(" ".join(words))
+    except OSError:
+        pass
+    return [[q, ", ".join(w), why] for (q, why), w in out.items()]
+
+
+def ask(text):
+    """Where a command would run. Nothing is started."""
+    with open(CONFIG + "/rules.txt") as f:
+        q, rule, why, other = decide(text, "/no-project", parse_rules(f.read())[0])
+    return {"queue": q, "rule": rule, "reason": why, "other": other}
+
+
+def one_job(ident, what="show"):
+    job = next((j for j in all_jobs()[0] if j["id"] == ident), None)
+    if not job:
+        sys.exit("There is no such job.")
+    there = IS_MAC and job.get("far")
+    if what == "show":
+        for k in ("name", "cmd", "project", "by", "queue", "state", "now", "rule", "reason", "other", "seen", "code"):
+            if job.get(k) not in (None, ""):
+                print(f"{k:<8} {job[k]}")
+    elif what == "log":
+        if there:
+            far("_log", ident)
+        else:
+            print_log(ident)
+    elif what == "mac":
+        if job["state"] != "waiting" or job["queue"] != "cpu" or job.get("pueue") is not None:
+            sys.exit("Only a job that waits for the desktop can move to the Mac.")
+        open(folder(ident) + "/move", "w").close()
+        print("The job moves to the Mac.")
+    elif what in ("cancel", "pause", "resume"):
+        if job["state"] not in ("waiting", "running", "paused"):
+            sys.exit("This job is already at its end.")
+        if job.get("pueue") is None:
+            if what == "cancel":
+                write(folder(ident) + "/end.json", {"t": time.time(), "code": 130, "cancelled": True})
+            return
+        (far("_do", ident, what) if there else do(ident, what))
+    else:
+        sys.exit(__doc__)
+
+
+def print_log(ident):
+    try:
+        with open(folder(ident) + "/log", "rb") as f:
+            shutil.copyfileobj(f, sys.stdout.buffer)
+    except FileNotFoundError:
+        print("No output yet.")
+
+
+def do(ident, what):
+    job = state(ident, pueue_tasks())
+    n = str(job["pueue"])
+    if what == "cancel":
+        # a waiting job is not running yet, so it is removed from the queue
+        if subprocess.run([PUEUE, "kill", n], capture_output=True).returncode or job["state"] == "waiting":
+            subprocess.run([PUEUE, "remove", n], capture_output=True)
+        write(folder(ident) + "/end.json", {"t": time.time(), "code": 130, "cancelled": True})
+    else:
+        if subprocess.run([PUEUE, "pause" if what == "pause" else "start", n], capture_output=True).returncode:
+            sys.exit("Pueue could not do this. The job is possibly at its end.")
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["run"]:
+        sys.exit(run_job(a[1:]))
+    if a[:1] == ["jobs"]:
+        show_jobs("--json" in a)
+    elif a[:1] == ["job"] and len(a) in (2, 3):
+        one_job(*a[1:])
+    # used by this program itself
+    elif a[:1] == ["_prepare"] and len(a) == 2 and re.fullmatch(r"[\w. -]+", a[1]):
+        os.makedirs(JOBS, mode=0o700, exist_ok=True)
+        os.chmod(JOBS, 0o700)
+        os.makedirs(os.path.join(JOBS, "_projects", a[1]), mode=0o700, exist_ok=True)
+    elif a[:1] == ["_start"]:
+        print(start(json.load(sys.stdin)))
+    elif a[:1] == ["_work"]:
+        work(a[1])
+    elif a[:1] == ["_watch"]:
+        watch(a[1], int(a[2]))
+    elif a[:1] == ["_state"]:
+        print(json.dumps(state(a[1], pueue_tasks())))
+    elif a[:1] == ["_states"]:
+        print(json.dumps({"jobs": states(), "limits": limits()}))
+    elif a[:1] == ["_panel"]:
+        print(json.dumps(panel()))
+    elif a[:1] == ["_ask"] and len(a) == 2:
+        print(json.dumps(ask(a[1])))
+    elif a[:1] == ["_limit"] and len(a) == 3:
+        if a[1] not in QUEUES or not 1 <= int(a[2]) <= 16:
+            sys.exit("Use a number from 1 to 16.")
+        if IS_MAC and a[1] != "mac":
+            sys.exit(far(*a).returncode)
+        limits(a[1], int(a[2]))
+    elif a[:1] == ["_log"]:
+        print_log(a[1])
+    elif a[:1] == ["_do"]:
+        do(a[1], a[2])
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

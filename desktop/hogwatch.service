@@ -1,0 +1,12 @@
+[Unit]
+Description=Hogwatch alerts for processes that use too much memory or CPU
+After=hogwatch-glances.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I -u %h/.local/bin/hogwatch daemon
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=default.target

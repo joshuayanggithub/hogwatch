@@ -1,0 +1,2185 @@
+#!/opt/homebrew/bin/python3 -I
+"""hogwatch - find processes and apps that use too much memory or CPU.
+
+  hogwatch                 show the top apps and processes now (with PIDs)
+  hogwatch -n 25           show more rows
+  hogwatch info PID        full details of one process
+  hogwatch kill PID [-9]   stop one process (SIGTERM; -9 = SIGKILL)
+  hogwatch quit "App"      quit an app the normal way (Chrome keeps its tabs)
+  hogwatch daemon          watch loop (run by launchd); sends notifications
+  hogwatch alerts          show the last alerts
+  hogwatch test            send a test notification
+  hogwatch settings [KEY N]  show or change the limits for alerts
+  hogwatch open            open the home page (both computers, history)
+  hogwatch open desktop    open the live process page of the desktop
+
+Runs on macOS and on Linux. On Linux the CPU numbers come from the local
+Glances server (service hogwatch-glances), because ps shows only a
+lifetime average there.
+
+Thresholds: edit ~/.config/hogwatch.json (made on first daemon run).
+Memory on macOS is the "footprint" (what Activity Monitor shows): it includes
+compressed memory, so a big app that sits in swap still counts. On Linux it is
+resident memory plus swap.
+"""
+import pwd
+import ctypes
+import hashlib
+import hmac
+import http.server
+import base64
+import json
+import os
+import plistlib
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+CONFIG = os.path.join(HOME, ".config", "hogwatch.json")
+IS_MAC = sys.platform == "darwin"
+LOGDIR = (os.path.join(HOME, "Library", "Logs", "hogwatch") if IS_MAC
+          else os.path.join(HOME, ".local", "state", "hogwatch"))
+try:                                            # names of your computers, see README.md
+    with open(os.path.join(HOME, ".config", "hogwatch", "site.json")) as f:
+        SITE = json.load(f)
+except (OSError, ValueError):
+    SITE = {}
+PAGES = {"home": SITE.get("history", "http://127.0.0.1:8090"),
+         "desktop": SITE.get("live", "http://127.0.0.1:61208")}
+GLANCES = "http://127.0.0.1:61208/api/5/processlist"
+PASSWORD = os.path.join(HOME, ".config", "hogwatch", "password")
+HUB = "http://127.0.0.1:8090/api/collections/"
+EVENTS = os.path.join(LOGDIR, "events.jsonl")   # alerts, for the other computers
+SEEN = os.path.join(LOGDIR, "remote-seen.json") # last alert shown from each of them
+ALERTLOG = os.path.join(LOGDIR, "alerts.log")
+PANEL = os.path.join(HOME, ".config", "hogwatch", "panel")      # the page of the panel
+PANEL_KEY = os.path.join(HOME, ".config", "hogwatch", "panel-key")
+PANEL_PORT = 8392
+ICONS = os.path.join(HOME, "Library", "Caches", "hogwatch")
+DESK_ICONS = os.path.join(ICONS, "desktop.json")  # icon name -> file, copied from the other computers
+# the icon for the iOS Simulator: its own app, else Xcode (newer Xcode has no Simulator.app)
+SIMULATOR = ["/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app",
+             "/Applications/Xcode.app"]
+HUB_NAME = SITE.get("mac_name", "MacBook Air")  # name of this Mac in the hub
+HUB_ON = os.path.join(LOGDIR, "hub-on.json")    # machine alerts that are active now
+SHOWN = os.path.join(LOGDIR, "shown.json")      # alerts already shown, kept over a restart
+NOW = os.path.join(LOGDIR, "now.json")          # last measurement, for the menu
+
+DEFAULTS = {
+    "interval_sec": 60,
+    "proc_mem_mb": 2048,        # one process bigger than this -> alert
+    "app_mem_mb": 5120,         # one app (all its helpers together) -> alert
+    "cpu_percent": 90,          # one process above this ...
+    "cpu_samples": 4,           # ... for this many checks in a row (4 x 60 s) -> alert
+    "swap_used_percent": 85,    # swap almost full -> alert
+    "cooldown_min": 30,         # do not repeat the same alert sooner ...
+    "regrow_percent": 25,       # ... unless it grew by this much
+    "grow_window_min": 30,      # memory that keeps growing: in this time ...
+    "grow_mb": 1024,            # ... a process grew by at least this much ...
+    "grow_percent": 50,         # ... and by at least this part of its size -> alert
+    "copies": 25,               # this many copies of one program ...
+    "copies_mem_mb": 1024,      # ... that use this much together -> alert
+    "mem_free_percent": 0,      # free memory below this -> alert (0 = off)
+    "remotes": [SITE["desktop"]] if SITE.get("desktop") else [],  # also show the alerts of these computers
+    "ignore": ["kernel_task", "WindowServer", "hogwatch"],
+}
+if not IS_MAC:
+    # A compute machine: big, long jobs are normal, so the limits are higher.
+    DEFAULTS.update({"proc_mem_mb": 16384, "app_mem_mb": 32768,
+                     "cpu_samples": 120, "swap_used_percent": 101,
+                     "grow_mb": 8192, "copies_mem_mb": 16384,
+                     "mem_free_percent": 10, "remotes": [],
+                     "ignore": ["hogwatch"]})
+
+PROTECTED = {"kernel_task", "launchd", "WindowServer", "loginwindow",
+             "Finder", "Dock", "SystemUIServer", "coreaudiod",
+             "systemd", "gnome-shell", "Xorg", "Xwayland", "gdm-session-wor",
+             "sshd", "tailscaled", "dbus-daemon"}
+
+
+# ---------------------------------------------------------------- sampling
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
+def to_mb(s):
+    s = s.rstrip("+-")
+    m = re.match(r"([\d.]+)([BKMGT]?)", s)
+    if not m:
+        return 0.0
+    v = float(m.group(1))
+    return v * {"B": 1 / 1048576, "K": 1 / 1024, "M": 1, "G": 1024,
+                "T": 1048576, "": 1 / 1048576}[m.group(2)]
+
+
+def app_of(path):
+    """Outermost .app bundle name, else the program's file name."""
+    m = re.search(r"/([^/]+)\.app/", path)
+    return m.group(1) if m else os.path.basename(path) or path
+
+
+# ---------------------------------------------------------------- names and origins
+# What each process is (a useful name made from its arguments) and what started it
+# (its origin: the app or service at the top of its parents, and the agent session in
+# it). These functions get plain data, so that tests can give them made-up processes.
+SECRET = (r"(?:token|secret|passw|pwd|auth|bearer|credential|cookie|api[-_]?key|access[-_]?key"
+          r"|private[-_]?key|session|signature|key)")
+PREFIX = re.compile(r"\b(?:sk-|sk_|rk_|pk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-"
+                    r"|xox[abprs]-|AKIA|ASIA|AIza|eyJ|ya29\.|hf_|npm_)[A-Za-z0-9_\-.=+/]{8,}")
+
+
+def random_like(s):
+    """True for a long string that looks like a key or a password, not like a word."""
+    digits = sum(c.isdigit() for c in s)
+    lower, upper = any(c.islower() for c in s), any(c.isupper() for c in s)
+    return ((digits >= 4 and (lower or upper)) or (lower and upper and digits and len(s) >= 24)
+            or (len(s) >= 32 and bool(re.fullmatch(r"[0-9a-fA-F]+", s))))
+
+
+def redact(text, keep=300):
+    """A command line with its secrets removed, cut to `keep` characters.
+
+    Removes the value after a word with token, key, secret, password, auth, bearer and
+    similar, user:password@ in addresses, known key formats and long random strings."""
+    text = text[:2 * keep]
+    if len(text) == 2 * keep:              # the last word can be cut: drop it
+        text = text.rsplit(None, 1)[0] if " " in text.strip() else ""
+    out, hide = [], False
+    for w in text.split():
+        low = w.lower()
+        if hide and low in ("bearer", "basic", "token"):
+            out.append(w)                  # "Authorization: Bearer xyz": hide xyz
+            continue
+        if hide and not w.startswith("-"):
+            out.append("***")
+            hide = False
+            continue
+        hide = False
+        if (re.fullmatch(r"-{1,2}[\w.-]*" + SECRET + r"[\w.-]*", low)
+                or low in ("bearer", "authorization:", "-u", "--user")):
+            hide = True                    # the next word is the value
+            out.append(w)
+            continue
+        if len(w) >= 8 or "=" in w or ":" in w or "@" in w:
+            w = re.sub(r"(\w+://)[^/\s@]+@", r"\1***@", w)
+            w = re.sub(r"(?i)([?&;][^=&#\s]*" + SECRET + r"[^=&#\s]*=)[^&#\s]+", r"\1***", w)
+            m = re.match(r"(?i)(-{0,2}[^=:/\s]*" + SECRET + r"[^=:/\s]*[=:])(?!//)(.+)", w)
+            if m:
+                w = m.group(1) + "***"
+            w = PREFIX.sub("***", w)
+            w = re.sub(r"[A-Za-z0-9_+=\-]{24,}",
+                       lambda m: "***" if random_like(m.group(0)) else m.group(0), w)
+        out.append(w)
+    text = " ".join(out)
+    return text if len(text) <= keep else text[:keep - 1] + "…"
+
+
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "-zsh", "-bash", "-sh"}
+RUNNERS = {"npx", "pnpx", "bunx", "uvx"}
+TOOLS = {"npm", "pnpm", "yarn", "bun", "uv", "deno"}
+SCRIPTED = {"node", "nodejs", "tsx", "ts-node", "ruby", "perl", "php", "python", "pythonw",
+            "java", "osascript"} | SHELLS | RUNNERS | TOOLS
+AGENTS = {"claude", "codex", "agy", "gemini", "aider", "opencode", "cursor-agent", "amp",
+          "goose", "copilot", "crush"}
+
+
+def from_path(p):
+    """A short name for a script path: the package in node_modules, else the file name."""
+    p = p.strip("'\"")
+    if "node_modules/" in p:
+        parts = p.rsplit("node_modules/", 1)[1].split("/")
+        if parts[0] == ".bin" and len(parts) > 1:
+            return parts[1]
+        return "/".join(parts[:2]) if parts[0].startswith("@") and len(parts) > 1 else parts[0]
+    parts = [x for x in p.split("/") if x]
+    if not parts:
+        return ""
+    name = re.sub(r"\.(m?[jt]s|cjs|py|rb|pl|php|sh|jar)$", "", parts[-1])
+    for x in reversed(parts[:-1]):         # index.js -> the name of its folder
+        if name not in ("index", "main", "cli", "run", "start", "__main__", "bin", "dist", "lib",
+                        "src", "build", "out"):
+            break
+        name = x
+    return name
+
+
+def package(w):
+    """@scope/name@1.2 -> @scope/name"""
+    return w[:w.rindex("@")] if w.rfind("@") > 0 else w
+
+
+def script_of(kind, rest):
+    """The script, module or package that an interpreter runs, or ""."""
+    words = [w for w in rest if w]
+    if kind in SHELLS:
+        if "-c" in words:
+            for w in words[words.index("-c") + 1:]:
+                if not re.match(r"\w+=|(exec|env|nohup|time|command)$|\d*[<>&;|]", w):
+                    return os.path.basename(w.strip("'\"("))
+            return ""
+        words = [w for w in words if not w.startswith("-")]
+        return from_path(words[0]) if words else ""
+    if kind in RUNNERS or kind in TOOLS:
+        flags = {"--python", "-p", "--with", "--from", "--directory", "--project", "--package",
+                 "--prefix", "-C", "--cwd", "--filter", "--workspace", "--index-url", "-r",
+                 "--extra-index-url", "--env-file", "--node-options"}
+        left, skip = [], False             # the words that are not options
+        for i, w in enumerate(words):
+            if not skip and not w.startswith("-"):
+                left.append((i, w))
+            skip = w in flags
+        if left and left[0][1] == "tool" and kind == "uv":
+            left = left[1:]
+        if kind in TOOLS and len(left) > 1 and left[0][1] in ("exec", "x", "dlx", "run",
+                                                              "run-script"):
+            if left[0][1].startswith("run") and kind not in ("uv", "deno") and not re.search(
+                    r"[/.]", left[1][1]):
+                return "run " + left[1][1]  # npm run dev
+            left = left[1:]
+        if not left:
+            return ""
+        i, w = left[0]
+        inner = re.sub(r"[\d.]+$", "", os.path.basename(w).lower())
+        if inner in SCRIPTED and inner not in RUNNERS | TOOLS:  # uv run python train.py
+            return script_of(inner, words[i + 1:]) or os.path.basename(w)
+        return package(w) if kind in RUNNERS or "/" not in w and "." not in w else from_path(w)
+    if kind == "java":
+        for i, w in enumerate(words):
+            if w == "-jar" and i + 1 < len(words):
+                return from_path(words[i + 1])
+        skip = False
+        for w in words:
+            if skip or w.startswith("-"):
+                skip = w in ("-cp", "-classpath", "--class-path", "-p", "--module-path")
+                continue
+            return w.rsplit(".", 1)[-1]
+        return ""
+    with_value = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-W", "-X",
+                  "--title", "--input-type", "--conditions", "-C"} | ({"-I"} if kind == "ruby" else set())
+    skip = False
+    for i, w in enumerate(words):
+        if skip:
+            skip = False
+            continue
+        if kind in ("python", "pythonw") and w == "-m" and i + 1 < len(words):
+            return words[i + 1]
+        if w in ("-c", "-e", "--eval", "-p", "--print"):
+            return ""                      # code on the command line, no file
+        if w in with_value:
+            skip = True
+            continue
+        if w.startswith("-"):
+            continue
+        return from_path(w)
+    return ""
+
+
+def label(name, args):
+    """A useful name: "vite (node)" in place of "node". args must be redacted already."""
+    words = args.split()
+    prog = name
+    if len(name) == 15:                    # Linux cuts names at 15 characters
+        prog = next((os.path.basename(w) for w in words[:3]
+                     if os.path.basename(w).startswith(name)), name)
+    kind = re.sub(r"[\d.]+$", "", prog.lower())
+    if kind in SCRIPTED and words:
+        s = script_of(kind, words[1:])
+        if s and s.lower() not in (prog.lower(), kind, "***"):
+            return f"{s} ({prog})"
+    return prog
+
+
+def agent_of(p):
+    """'claude', 'codex', ... if this process is a coding agent, else ""."""
+    words = (p.get("label") or p["name"]).lower().replace("(", " ").split()
+    first = os.path.basename(words[0]) if words else ""
+    if first in AGENTS:
+        return first
+    for key, agent in (("claude-code", "claude"), ("@openai/codex", "codex"),
+                       ("gemini-cli", "gemini")):
+        if key in first:
+            return agent
+    return ""
+
+
+def unit_of(cgroup):
+    """The systemd unit in the text of /proc/PID/cgroup."""
+    for line in cgroup.splitlines():
+        if line.startswith("0::"):
+            return line.rsplit("/", 1)[-1]
+    return ""
+
+
+def unit_name(unit, names):
+    """(origin name, kind) of a systemd unit. names: desktop file id -> app name."""
+    u = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), unit)
+    m = (re.match(r"app-(?:gnome-|kde-|flatpak-|xfce-)?(.+?)(?:-\d+)?\.scope$", u)
+         or re.match(r"app-(?:gnome-|kde-|flatpak-|xfce-)?(.+?)@[^.]*\.service$", u))
+    if m:
+        i = m.group(1)
+        if names.get(i) or names.get(i.lower()):
+            return names.get(i) or names.get(i.lower()), "app"
+        base = max((k for k in names if i.startswith(k + "-")), key=len, default="")
+        return (f"{names[base]} ({i[len(base) + 1:]})" if base else i), "app"
+    if u.startswith("snap.") and u.count(".") >= 2:
+        return u.split(".")[1], "app"
+    if re.match(r"(docker|libpod)-", u):
+        return "Docker", "unit"
+    m = re.match(r"(.+?)(?:@[^.]*)?\.service$", u)
+    if m and not u.startswith("user@"):
+        return names.get(m.group(1), m.group(1)), "unit"
+    return "", "other"                     # login session, init.scope, a terminal tab ...
+
+
+SYSTEM_PATHS = ("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/",
+                "/Library/Apple/")
+
+
+def origins(procs, me, home="", names=None, mac=IS_MAC):
+    """Add label, org (origin), how, sid and ses (agent session) to each process.
+
+    procs: {pid: {pid, ppid, user, name, path, app, args (redacted), and if known:
+    pgid, cwd, resp (Mac: the responsible PID), unit (Linux: systemd unit)}}."""
+    names = names or {}
+    for p in procs.values():
+        p["label"] = label(p["name"], p.get("args", ""))
+    # pid 0 and 1, and on Linux the systemd of each user, start programs: they are not origins
+    launch = {0, 1} | {pid for pid, p in procs.items() if p["name"] == "systemd" and p["ppid"] == 1}
+    kids = {}
+    for p in procs.values():
+        kids.setdefault(p["ppid"], []).append(p["pid"])
+
+    def chain(pid):
+        c = []
+        while pid in procs and pid not in c and len(c) < 64:
+            c.append(pid)
+            if procs[pid]["ppid"] in launch:
+                break
+            pid = procs[pid]["ppid"]
+        return c[::-1]                     # the top first
+
+    memo = {}
+
+    def top_origin(top, depth=0):
+        """(name, how) for the process at the top of a chain."""
+        if top in memo:
+            return memo[top]
+        p = procs[top]
+        path, unit = p.get("path", ""), unit_name(p.get("unit", ""), names)
+        if re.search(r"\.app/", path) and p["app"] != "Python":
+            found = (p["app"], "p")
+        elif "/CoreSimulator" in path:
+            found = ("Simulator", "p")
+        elif unit[1] in ("app", "unit"):
+            found = (unit[0], "a" if unit[1] == "app" else "u")
+        elif (p.get("resp") and p["resp"] != top and p["resp"] in procs and depth < 3
+              and p["ppid"] == 1):
+            found = (top_origin(chain(p["resp"])[0], depth + 1)[0], "r")
+        elif (p.get("pgid") and p["pgid"] != top and p["pgid"] in procs and depth < 3
+              and chain(p["pgid"])[0] != top):
+            found = (top_origin(chain(p["pgid"])[0], depth + 1)[0], "g")
+        elif p["user"] != me or (mac and path.startswith(SYSTEM_PATHS)) or top in launch:
+            found = ("System", "s")
+        elif kids.get(top):
+            found = (p["label"], "p")
+        else:
+            found = ("Started by the system", "n")
+        memo[top] = found
+        return found
+
+    def project(p):
+        cwd = p.get("cwd", "")
+        if not cwd or re.match(r"/(private/)?(tmp|var/folders)/|/tmp$", cwd):
+            return None                    # a helper in a temporary folder: not a session
+        return "~" if cwd == home else os.path.basename(cwd.rstrip("/")) or cwd
+
+    for pid, p in procs.items():
+        c = chain(pid)
+        own = unit_name(p.get("unit", ""), names) if p.get("unit") else ("", "other")
+        if own[1] in ("app", "unit"):      # Linux: the unit of the process is a sure answer
+            p["org"], p["how"] = own[0], "a" if own[1] == "app" else "u"
+        else:
+            p["org"], p["how"] = top_origin(c[0])
+        p["sid"], p["ses"] = 0, ""
+        found = [(x, agent_of(procs[x]), project(procs[x])) for x in c]
+        found = [f for f in found if f[1] and f[2]]
+        if found:                          # the first agent in a project folder
+            x, agent, folder = next((f for f in found if f[2] != "~"), found[0])
+            p["sid"], p["ses"] = x, f"{agent} · {folder}"
+        elif p["how"] == "r":              # macOS started the top (a helper, or its parent ended)
+            top = procs[c[0]]
+            p["ses"] = f"{top['label']} · started by macOS"
+            p["sid"] = "t:" + top["label"]
+    for p in procs.values():               # parent ended, but its group leader has a session
+        lead = procs.get(p.get("pgid"))
+        if p["how"] == "g" and not p["sid"] and lead and isinstance(lead["sid"], int) and lead["sid"] > 0:
+            p["sid"], p["ses"] = lead["sid"], lead["ses"]
+    return procs
+
+
+def chain_of(pid, by_pid):
+    """[(pid, label)] from the top parent to this process, for the details."""
+    c = []
+    while pid in by_pid and pid not in [x for x, _ in c] and len(c) < 40:
+        p = by_pid[pid]
+        c.append((pid, p.get("label") or p["name"]))
+        if pid in (0, 1):
+            break
+        pid = p.get("ppid", 0)
+    return c[::-1]
+
+
+# ---------------------------------------------------------------- Linux app icons
+APP_DIRS = ["/usr/share/applications", "/usr/local/share/applications",
+            HOME + "/.local/share/applications", "/var/lib/snapd/desktop/applications",
+            "/var/lib/flatpak/exports/share/applications",
+            HOME + "/.local/share/flatpak/exports/share/applications"]
+ICON_DIRS = [HOME + "/.local/share/icons", HOME + "/.icons", "/usr/share/icons",
+             "/usr/local/share/icons", "/var/lib/flatpak/exports/share/icons",
+             HOME + "/.local/share/flatpak/exports/share/icons"]
+FLAT_ICON_DIRS = ["/var/lib/snapd/desktop/icons", "/usr/share/pixmaps"]
+APPS = {"t": 0, "data": {"names": {}, "icons": {}}}
+
+
+def parse_desktop(text):
+    """The [Desktop Entry] keys of a .desktop file."""
+    keys, inside = {}, False
+    for line in text.splitlines():
+        if line.startswith("["):
+            inside = line.strip() == "[Desktop Entry]"
+        elif inside and "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            keys.setdefault(k.strip(), v.strip())
+    return keys
+
+
+def exec_program(cmd):
+    """The program of an Exec= line: skips env, VAR=value and "flatpak run"."""
+    words = [w.strip("'\"") for w in cmd.split() if not w.startswith("%")]
+    while words and (words[0] == "env" or "=" in words[0]):
+        words = words[1:]
+    if len(words) > 2 and os.path.basename(words[0]) == "flatpak" and words[1] == "run":
+        rest = [w for w in words[2:] if not w.startswith("-")]
+        return rest[0] if rest else ""
+    return os.path.basename(words[0]) if words else ""
+
+
+def desktop_apps():
+    """{"names": {desktop id: name}, "icons": {program, id or name: icon}}. Read once an hour."""
+    if time.time() - APPS["t"] < 3600:
+        return APPS["data"]
+    names, icons = {}, {}
+    for d in APP_DIRS:
+        for root, _, files in os.walk(d):
+            for f in files:
+                if not f.endswith(".desktop"):
+                    continue
+                try:
+                    with open(os.path.join(root, f), errors="replace") as fh:
+                        k = parse_desktop(fh.read(65536))
+                except OSError:
+                    continue
+                if k.get("Type", "Application") != "Application" or not k.get("Name"):
+                    continue
+                i = os.path.relpath(os.path.join(root, f), d)[:-8].replace("/", "-")
+                names.setdefault(i, k["Name"])
+                names.setdefault(i.lower(), k["Name"])
+                if not k.get("Icon"):
+                    continue
+                for key in (i, i.lower(), k["Name"], exec_program(k.get("Exec", "")),
+                            os.path.basename(k.get("TryExec", "")),
+                            k.get("StartupWMClass", "").lower()):
+                    if key and (key not in icons or k.get("NoDisplay") != "true"):
+                        icons[key] = k["Icon"]
+    APPS.update(t=time.time(), data={"names": names, "icons": icons})
+    return APPS["data"]
+
+
+def icon_file(ref):
+    """The file of an icon name (or path) in the icon themes, or ""."""
+    if ref.startswith("/"):
+        return ref if ref.endswith((".png", ".svg")) and os.path.isfile(ref) else ""
+    if "/" in ref or not ref:
+        return ""
+    sizes = ["48x48", "64x64", "scalable", "32x32", "128x128", "96x96", "256x256", "24x24",
+             "512x512"]
+    for base in ICON_DIRS:
+        try:
+            themes = sorted(os.listdir(base), key=lambda t: (t != "hicolor", t not in (
+                "Yaru", "Adwaita", "Papirus", "breeze", "gnome"), t))
+        except OSError:
+            continue
+        for theme in themes:
+            for size in sizes:
+                for kind in ("apps", "mimetypes", "categories", "status"):
+                    for ext in (".png", ".svg"):
+                        f = os.path.join(base, theme, size, kind, ref + ext)
+                        if os.path.isfile(f):
+                            return f
+    for base in FLAT_ICON_DIRS:
+        for ext in (".png", ".svg"):
+            if os.path.isfile(os.path.join(base, ref + ext)):
+                return os.path.join(base, ref + ext)
+    return ""
+
+
+def linux_icons(procs):
+    """{program or origin name: icon name} for the processes that have a .desktop file."""
+    icons, found = desktop_apps()["icons"], {"_exec": "application-x-executable"}
+    for p in procs.values():
+        prog = p.get("label", p["name"]).split(" (")[0]
+        for key in (p["app"], os.path.basename(p.get("path", "")), prog, prog.lower()):
+            if key in icons:
+                found.setdefault(p["app"], icons[key])
+                break
+        org = re.sub(r" \(.*\)$", "", p.get("org", ""))   # "Google Chrome (profile2)"
+        if org in icons:
+            found.setdefault(p["org"], icons[org])
+            word = re.split(r"[-_ .]", p["app"].lower())[0]
+            if p.get("how") == "a" and word and word in (icons[org] + org).lower():
+                found.setdefault(p["app"], icons[org])  # chrome in "Google Chrome"
+    return found
+
+
+def icon_data(refs):
+    """{ref: [ext, base64]} for the icons that exist and are smaller than 256 KB."""
+    found = {}
+    for ref in refs[:80]:
+        f = icon_file(str(ref))
+        try:
+            if f and os.path.getsize(f) <= 262144:
+                with open(f, "rb") as fh:
+                    found[ref] = [f[-3:], base64.b64encode(fh.read()).decode()]
+        except OSError:
+            pass
+    return found
+
+
+_LIBS = {}
+
+
+def mac_lib(name):
+    if name not in _LIBS:
+        try:
+            _LIBS[name] = ctypes.CDLL(name)
+        except OSError:
+            _LIBS[name] = None
+    return _LIBS[name]
+
+
+def mac_cwd(pid):
+    """The working folder of a process of this user (libproc: fast, no lsof)."""
+    lib = mac_lib("/usr/lib/libproc.dylib")
+    if not lib:
+        return ""
+    buf = ctypes.create_string_buffer(2352)   # struct proc_vnodepathinfo
+    if lib.proc_pidinfo(pid, 9, ctypes.c_uint64(0), buf, 2352) < 2352:
+        return ""
+    return buf.raw[152:1176].split(b"\0", 1)[0].decode(errors="replace")
+
+
+def mac_responsible(pid):
+    """The PID that macOS holds responsible for a process (the app that started it)."""
+    try:
+        f = mac_lib(None).responsibility_get_pid_responsible_for_pid
+        f.restype, f.argtypes = ctypes.c_int, [ctypes.c_int]
+        return f(pid)
+    except (AttributeError, OSError, TypeError):
+        return 0
+
+
+def glances_cpu():
+    """{pid: CPU percent now} from the local Glances server."""
+    with open(PASSWORD) as f:
+        key = base64.b64encode(b"hogwatch:" + f.read().strip().encode()).decode()
+    req = urllib.request.Request(GLANCES, headers={"Authorization": "Basic " + key})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return {p["pid"]: p.get("cpu_percent") or 0.0 for p in json.load(r)["data"]}
+
+
+def sample_linux():
+    try:
+        cpu = glances_cpu()
+    except Exception as e:  # memory rules still work without Glances
+        print(f"{datetime.now():%F %T} no CPU data from Glances: {e!r}", flush=True)
+        cpu = {}
+    gpu = {}
+    try:
+        for line in run(["nvidia-smi", "--query-compute-apps=pid,used_memory",
+                         "--format=csv,noheader,nounits"]).splitlines():
+            pid, mb = line.split(",")
+            if mb.strip().isdigit():
+                gpu[int(pid)] = gpu.get(int(pid), 0) + int(mb)
+    except (OSError, ValueError):
+        pass
+    procs = {}
+    for line in run(["ps", "-Ao", "pid=,ppid=,pgid=,rss=,nlwp=,etime=,user=,comm="]).splitlines():
+        p = line.split(None, 7)
+        if len(p) < 8 or p[3] == "0":      # rss 0 = kernel thread
+            continue
+        pid, swapped, path, args, cwd, unit = int(p[0]), 0.0, p[7], "", "", ""
+        try:
+            with open(f"/proc/{pid}/cgroup") as f:
+                unit = unit_of(f.read())
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = redact(f.read(4096).replace(b"\0", b" ").decode(errors="replace"))
+            with open(f"/proc/{pid}/status") as f:
+                m = re.search(r"VmSwap:\s+(\d+)", f.read())
+                swapped = int(m.group(1)) / 1024 if m else 0.0
+            path = os.readlink(f"/proc/{pid}/exe")
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:                    # ended, or owned by another user
+            pass
+        procs[pid] = {"pid": pid, "ppid": int(p[1]), "pgid": int(p[2]), "cpu": cpu.get(pid, 0.0),
+                      "etime": p[5], "user": p[6], "path": path, "name": p[7],
+                      "app": p[7], "mem": int(p[3]) / 1024 + swapped, "args": args, "cwd": cwd,
+                      "unit": unit, "cmprs": swapped, "th": p[4], "gpu": gpu.get(pid, 0)}
+    origins(procs, pwd.getpwuid(os.getuid()).pw_name, HOME, desktop_apps()["names"])
+    with open("/proc/meminfo") as f:
+        mi = {k: int(v.split()[0]) / 1024 for k, v in
+              (line.split(":") for line in f)}
+    return procs, {"total": mi["SwapTotal"], "used": mi["SwapTotal"] - mi["SwapFree"],
+                   "free_percent": mi["MemAvailable"] / mi["MemTotal"] * 100}
+
+
+def sample():
+    """Return {pid: info} for all processes, plus swap info."""
+    if not IS_MAC:
+        return sample_linux()
+    procs = {}
+    # ps: CPU (average over the last minute), elapsed time, user, full path
+    for line in run(["ps", "-Ao", "pid=,ppid=,pcpu=,etime=,user=,comm="]).splitlines():
+        p = line.split(None, 5)
+        if len(p) < 6:
+            continue
+        pid = int(p[0])
+        procs[pid] = {"pid": pid, "ppid": int(p[1]), "cpu": float(p[2]),
+                      "etime": p[3], "user": p[4], "path": p[5],
+                      "name": os.path.basename(p[5]), "app": app_of(p[5]),
+                      "mem": 0.0, "cmprs": 0.0, "th": "?", "args": "", "cwd": ""}
+    # one more ps for all arguments: "comm" and "args" both have spaces, so not in one call
+    me = pwd.getpwuid(os.getuid()).pw_name
+    for line in subprocess.run(["ps", "-Awwo", "pid=,pgid=,args="], capture_output=True,
+                               text=True, errors="replace").stdout.splitlines():
+        p = line.split(None, 2)
+        if len(p) == 3 and p[0].isdigit() and int(p[0]) in procs:
+            pr = procs[int(p[0])]
+            pr["pgid"], pr["args"] = int(p[1]), redact(p[2])
+    for pr in procs.values():
+        if pr["user"] == me:
+            pr["cwd"] = mac_cwd(pr["pid"])
+        if pr["ppid"] == 1:
+            pr["resp"] = mac_responsible(pr["pid"])
+    origins(procs, me, HOME)
+    # top: memory footprint (includes compressed/swapped memory)
+    out = run(["top", "-l", "1", "-o", "mem", "-n", "500",
+               "-stats", "pid,mem,cmprs,th"])
+    started = False
+    for line in out.splitlines():
+        if line.startswith("PID"):
+            started = True
+            continue
+        if not started:
+            continue
+        p = line.split()
+        if len(p) < 4 or not p[0].isdigit():
+            continue
+        pid = int(p[0])
+        if pid in procs:
+            procs[pid]["mem"] = to_mb(p[1])
+            procs[pid]["cmprs"] = to_mb(p[2])
+            procs[pid]["th"] = p[3].split("/")[0]
+    swap = run(["sysctl", "-n", "vm.swapusage"])
+    t = re.search(r"total = ([\d.]+)M", swap)
+    u = re.search(r"used = ([\d.]+)M", swap)
+    total = float(t.group(1)) if t else 0.0
+    used = float(u.group(1)) if u else 0.0
+    return procs, {"total": total, "used": used}
+
+
+def group_apps(procs):
+    apps = {}
+    for pr in procs.values():
+        a = apps.setdefault(pr["app"], {"app": pr["app"], "mem": 0.0, "cmprs": 0.0,
+                                        "cpu": 0.0, "pids": []})
+        a["mem"] += pr["mem"]
+        a["cmprs"] += pr["cmprs"]
+        a["cpu"] += pr["cpu"]
+        a["pids"].append(pr["pid"])
+    for a in apps.values():
+        a["pids"].sort(key=lambda pid: -procs[pid]["mem"])
+    return apps
+
+
+def fmt_mb(mb):
+    return f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{mb:.0f} MB"
+
+
+def args_of(pid):
+    """The command line of a process, with its secrets removed."""
+    return redact(run(["ps", "-o", "args=", "-p", str(pid)]).strip())
+
+
+def describe_proc(pr, procs):
+    parent = procs.get(pr["ppid"], {}).get("name", "?")
+    gpu = f"  GPU memory {fmt_mb(pr['gpu'])}" if pr.get("gpu") else ""
+    origin = f", started by: {pr['org']}" if pr.get("org") else ""
+    return (f"{pr.get('label') or pr['name']} (PID {pr['pid']}, app: {pr['app']}{origin})\n"
+            f"  memory {fmt_mb(pr['mem'])}  (compressed/swapped {fmt_mb(pr['cmprs'])})"
+            f"  CPU {pr['cpu']:.0f}%  threads {pr['th']}{gpu}\n"
+            f"  user {pr['user']}  running for {pr['etime']}"
+            f"  parent {parent} (PID {pr['ppid']})\n"
+            f"  path {pr['path']}\n"
+            f"  command {args_of(pr['pid'])[:300]}")
+
+
+def describe_app(a, procs):
+    lines = [f"{a['app']}: {fmt_mb(a['mem'])} in {len(a['pids'])} processes "
+             f"(compressed/swapped {fmt_mb(a['cmprs'])}, CPU {a['cpu']:.0f}%)",
+             "  biggest processes:"]
+    for pid in a["pids"][:5]:
+        pr = procs[pid]
+        lines.append(f"    PID {pid:>6}  {fmt_mb(pr['mem']):>8}  CPU {pr['cpu']:>4.0f}%  "
+                     f"up {pr['etime']:>11}  {pr['name']}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- notify
+def notify(title, subtitle, body):
+    os.makedirs(LOGDIR, exist_ok=True)
+    with open(EVENTS, "a") as f:
+        f.write(json.dumps({"t": time.time(), "title": title,
+                            "subtitle": subtitle, "body": body}) + "\n")
+    if not IS_MAC:
+        try:
+            subprocess.run(["notify-send", "-a", "Hogwatch", title,
+                            f"{subtitle}\n{body}"], capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass                           # the alert is still in the log
+        return
+    def q(s):
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    script = (f"display notification {q(body)} with title {q(title)} "
+              f"subtitle {q(subtitle)} sound name \"Funk\"")
+    subprocess.run(["osascript", "-e", script], capture_output=True)
+
+
+def log_alert(text):
+    os.makedirs(LOGDIR, exist_ok=True)
+    with open(os.open(ALERTLOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
+        f.write(f"===== {datetime.now():%Y-%m-%d %H:%M:%S} =====\n{text}\n\n")
+    os.chmod(ALERTLOG, 0o600)              # it holds command lines
+
+
+# ---------------------------------------------------------------- daemon
+def load_config():
+    cfg = dict(DEFAULTS)
+    if os.path.exists(CONFIG):
+        with open(CONFIG) as f:
+            cfg.update(json.load(f))
+    else:
+        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+        with open(CONFIG, "w") as f:
+            json.dump(DEFAULTS, f, indent=2)
+    return cfg
+
+
+def remote_alerts(cfg):
+    """Mac: show the new alerts of the other computers. Quiet if one is off."""
+    try:
+        with open(SEEN) as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = {}
+    for host in cfg["remotes"]:
+        try:
+            r = subprocess.run(["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                                host, "cd .local/state/hogwatch && { tail -n 50 events.jsonl;"
+                                " printf 'NOW '; cat now.json; echo; } 2>/dev/null; true"],
+                               capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            continue
+        if r.returncode:
+            continue
+        events = [json.loads(x) for x in r.stdout.splitlines() if x.startswith("{")]
+        for x in r.stdout.splitlines():
+            if x.startswith("NOW {"):
+                d = json.loads(x[4:])
+                write_json(os.path.join(LOGDIR, f"now-{host.split('@')[-1]}.json"), d)
+                copy_icons(host, d.get("icons") or {})
+        new = [e for e in events if e["t"] > seen.get(host, time.time() - 600)]
+        name = host.split("@")[-1]
+        for e in new[-3:]:                 # after a long sleep: only the newest three
+            more = f" (+{len(new) - 3} older)" if len(new) > 3 and e is new[-1] else ""
+            notify(f"{name}: {e['title']}", e["subtitle"], e["body"] + more)
+        for e in new:
+            log_alert(f"FROM {name} at {datetime.fromtimestamp(e['t']):%H:%M:%S}\n"
+                      f"{e['title']}\n  {e['subtitle']}\n  {e['body']}")
+        if events:
+            seen[host] = max(e["t"] for e in events)
+    os.makedirs(LOGDIR, exist_ok=True)
+    with open(SEEN, "w") as f:
+        json.dump(seen, f)
+
+
+def copy_icons(host, icons):
+    """Copy the app icons of another computer to this Mac, once: one ssh, only for new ones."""
+    try:
+        with open(DESK_ICONS) as f:
+            index = json.load(f)
+    except (OSError, ValueError):
+        index = {}
+    missing = sorted({ref for ref in icons.values() if isinstance(ref, str) and (
+        host + " " + ref not in index or (not index[host + " " + ref][0]
+                                          and time.time() - index[host + " " + ref][1] > 86400))})
+    if not missing:
+        return
+    try:
+        r = subprocess.run(["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host,
+                            ".local/bin/hogwatch icon-data"], input=json.dumps(missing[:80]),
+                           capture_output=True, text=True, timeout=40)
+        got = json.loads(r.stdout)
+    except (subprocess.TimeoutExpired, ValueError):
+        return
+    os.makedirs(ICONS, exist_ok=True)
+    for ref in missing[:80]:
+        name = ""
+        ext, data = (got.get(ref) or ["", ""])[:2]
+        if ext in ("png", "svg"):
+            name = "d-" + hashlib.sha256((host + " " + ref).encode()).hexdigest()[:16] + "." + ext
+            with open(os.path.join(ICONS, name), "wb") as f:
+                f.write(base64.b64decode(data))
+        index[host + " " + ref] = [name, time.time()]
+    write_json(DESK_ICONS, index)
+
+
+def hub_alerts(state):
+    """Desktop: turn the hub's machine alerts (disk, heat, ...) into Hogwatch alerts."""
+    def get(path, body=None):
+        head = {"Content-Type": "application/json"}
+        if state.get("token"):
+            head["Authorization"] = state["token"]
+        req = urllib.request.Request(HUB + path, headers=head,
+                                     data=json.dumps(body).encode() if body else None)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r)
+    try:
+        if not state.get("token"):
+            with open(PASSWORD) as f:
+                state["token"] = get("users/auth-with-password", {
+                    "identity": "owner@hogwatch.local", "password": f.read().strip()})["token"]
+        names = {x["id"]: x["name"] for x in get("systems/records?perPage=200")["items"]}
+        now = {x["id"]: x for x in get("alerts/records?perPage=500")["items"] if x["triggered"]}
+        if not names:                      # login expired: the hub gives empty lists
+            state.pop("token", None)
+            return
+    except Exception as e:
+        state.pop("token", None)
+        print(f"{datetime.now():%F %T} no hub data: {e!r}", flush=True)
+        return
+    for i in now.keys() - state.get("on", set()):
+        a = now[i]
+        what = ("is offline" if a["name"] == "Status"
+                else f"{a['name']} is above {a['value']:g}")
+        notify(f"{names.get(a['system'], '?')}: {what}", "Machine alert",
+               f"For {a['min']}+ min. Run: hogwatch open")
+        log_alert(f"MACHINE {names.get(a['system'], '?')}: {what}")
+    state["on"] = set(now)
+    write_json(HUB_ON, sorted(now))
+
+
+# ---------------------------------------------------------------- menu bar
+# The daemon saves each measurement; the menu only reads the saved files,
+# because a measurement can take 25 s on a loaded Mac.
+def start_times(pid=None):
+    """{pid: start time}. PID + start time is one process, also if the PID is used again."""
+    if IS_MAC:
+        out = subprocess.run(["ps"] + (["-p", str(pid)] if pid else ["-A"])
+                             + ["-o", "pid=,lstart="], capture_output=True, text=True,
+                             env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"}).stdout
+        return {int(x.split(None, 1)[0]): x.split(None, 1)[1].strip()
+                for x in out.splitlines()}
+    found = {}
+    for p in [str(pid)] if pid else filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{p}/stat") as f:
+                found[int(p)] = f.read().rsplit(")", 1)[1].split()[19]
+        except OSError:
+            pass
+    return found
+
+
+def token(pid, start):
+    return hashlib.sha256(f"{pid} {start}".encode()).hexdigest()[:12]
+
+
+def write_json(path, data):
+    os.makedirs(LOGDIR, exist_ok=True)
+    new = f"{path}.{threading.get_ident()}.new"
+    # only this user can read it: it holds command lines
+    with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(data, f)
+    os.chmod(new, 0o600)                   # also if an old file had other rights
+    os.replace(new, path)
+
+
+def cpu_total(memory):
+    """CPU use of the computer in percent since the last call with this memory (a dict)."""
+    if IS_MAC:
+        ticks, count = (ctypes.c_uint * 4)(), ctypes.c_uint(4)
+        c = ctypes.CDLL(None)
+        c.mach_host_self.restype = ctypes.c_uint
+        c.host_statistics(c.mach_host_self(), 3, ticks, ctypes.byref(count))
+        idle, total = ticks[2], sum(ticks)
+    else:
+        with open("/proc/stat") as f:
+            t = [int(x) for x in f.readline().split()[1:9]]
+        idle, total = t[3] + t[4], sum(t)
+    if "total" not in memory:
+        memory.update(idle=idle, total=total)
+        time.sleep(0.5)
+        return cpu_total(memory)
+    di, dt = ((idle - memory["idle"]) % 2**32, (total - memory["total"]) % 2**32)
+    if dt > 0:
+        memory.update(idle=idle, total=total, last=max(0.0, 100 - 100 * di / dt))
+    return memory.get("last", 0.0)
+
+
+def machine():
+    """Memory parts, storage and load of this computer (quick to read)."""
+    if IS_MAC:
+        v = {k: int(n) for k, n in re.findall(r'"?([^":\n]+)"?:\s+(\d+)\.', run(["vm_stat"]))}
+        page = os.sysconf("SC_PAGE_SIZE") / 1048576
+        total = int(run(["sysctl", "-n", "hw.memsize"]) or 0) / 1048576
+        parts = [["App", (v.get("Anonymous pages", 0) - v.get("Pages purgeable", 0)) * page],
+                 ["Wired", v.get("Pages wired down", 0) * page],
+                 ["Compressed", v.get("Pages occupied by compressor", 0) * page]]
+        level = run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"]).strip()
+        pressure = {"1": "Normal", "2": "Medium", "4": "High"}.get(level, "?")
+    else:
+        with open("/proc/meminfo") as f:
+            mi = {x.split(":")[0]: int(x.split()[1]) / 1024 for x in f}
+        total, pressure = mi["MemTotal"], ""
+        parts = [["Used", total - mi["MemAvailable"]]]
+    return {"total": total, "parts": parts, "pressure": pressure, "storage": storage(),
+            "load": os.getloadavg()}
+
+
+# ---------------------------------------------------------------- storage
+# Each storage place (a disk, or a RAID of several drives) with its method, its
+# drives, and three sizes: raw (all drives), usable (used + free), and free.
+# All sizes are bytes. The functions get their input as text, so that the tests
+# can check RAID types that these computers do not have.
+def can_fail(method, drives):
+    """How many drives can fail with no loss of data."""
+    m = method.lower()
+    if m in ("mirror", "raid1"):
+        return max(0, drives - 1)
+    return {"raidz1": 1, "raidz2": 2, "raidz3": 3, "draid1": 1, "draid2": 2, "draid3": 3,
+            "raid4": 1, "raid5": 1, "raid6": 2, "raid10": 1, "btrfs raid1": 1,
+            "btrfs raid1c3": 2, "btrfs raid1c4": 3, "btrfs raid10": 1, "btrfs raid5": 1,
+            "btrfs raid6": 2}.get(m, 0)
+
+
+def space(path):
+    """(used, free) in bytes. Linux keeps a reserve, which counts as neither."""
+    d = os.statvfs(path)
+    return (d.f_blocks - d.f_bfree) * d.f_frsize, d.f_bavail * d.f_frsize
+
+
+def place(name, fs, method, drives, used, free, state="ok", note="", fail=None):
+    return {"name": name, "fs": fs, "method": method, "drives": drives, "state": state,
+            "note": note, "raw": sum(d["size"] for d in drives), "used": used, "free": free,
+            "can_fail": can_fail(method, len(drives)) if fail is None else fail}
+
+
+def parse_zpool(text):
+    """`zpool status -LP` -> {pool: {"state", "note", "groups": [(method, [(device, state)])]}}"""
+    pools, pool, section, inside = {}, None, "", False
+    for line in text.splitlines():
+        m = re.match(r"\s*(pool|state|scan|status|errors|config):\s*(.*)", line)
+        if m and not line.startswith("\t"):
+            key, value = m.groups()
+            if key == "pool":
+                pool = pools.setdefault(value, {"state": "?", "note": "", "groups": []})
+                name, inside, section = value, False, ""
+            elif pool is not None and key == "state":
+                pool["state"] = value
+            elif pool is not None and key == "scan" and "in progress" in value:
+                pool["note"] = "Repair in progress" if "resilver" in value else "Check in progress"
+            continue
+        done = re.search(r"([\d.]+)% done", line)
+        if done and pool is not None and pool["note"]:
+            pool["note"] += f", {done.group(1)}%"
+        if line.startswith("\tNAME"):
+            inside = True
+            continue
+        if not inside or not line.startswith("\t") or pool is None:
+            continue
+        p = line.split()
+        level = (len(line[1:]) - len(line[1:].lstrip())) // 2
+        if level == 0:                     # the pool itself, or "logs", "cache", "spares"
+            section = "" if p[0] == name else p[0]
+            continue
+        if section:                        # these drives do not add space
+            continue
+        state = p[1] if len(p) > 1 else "?"
+        if level == 1:
+            kind = re.match(r"(mirror|raidz\d?|draid\d?)", p[0])
+            method = {"raidz": "raidz1", "draid": "draid1"}.get(
+                kind.group(1), kind.group(1)) if kind else "single"
+            pool["groups"].append((method, [] if kind else [(p[0], state)]))
+        elif not re.match(r"(replacing|spare|mirror|raidz)", p[0]):
+            pool["groups"][-1][1].append((p[0], state))
+    return pools
+
+
+def storage_linux(tree, zpool, zfs_list, read, folder, space=space):
+    """tree: lsblk JSON; zpool: status text; read(path): text or ""; folder(path): names."""
+    drives, holders, found, used = {}, {}, [], set()
+
+    def walk(node, top, path):
+        path = path + [node]
+        holders.setdefault(node["kname"], []).append((top, path))
+        for c in node.get("children") or []:
+            walk(c, top, path)
+    for d in tree["blockdevices"]:
+        if d["type"] == "disk" and int(d["size"] or 0) and not d["kname"].startswith(
+                ("loop", "zram", "ram", "nbd")):
+            kind = ("USB drive" if d["tran"] == "usb" else "Hard disk" if d["rota"] in (True, "1")
+                    else "SSD")
+            drives[d["kname"]] = {"id": d["kname"], "name": (d["model"] or d["kname"]).strip(),
+                                  "size": int(d["size"]), "kind": kind, "state": "ok"}
+            walk(d, d["kname"], [])
+
+    def member(device, state="ok"):
+        top = holders.get(device.split("/")[-1], [(None, None)])[0][0]
+        used.add(top)
+        base = drives.get(top) or {"id": device, "name": "Missing drive", "size": 0, "kind": ""}
+        return dict(base, state=state)
+
+    totals = {}
+    for line in zfs_list.splitlines():
+        n, u, a = line.split("\t")[:3]
+        totals[n] = (int(u), int(a))
+    for name, p in parse_zpool(zpool).items():
+        disks = [member(d, "ok" if s == "ONLINE" else s.lower())
+                 for _, g in p["groups"] for d, s in g]
+        kinds = [m for m, _ in p["groups"]]
+        method = kinds[0] if len(set(kinds)) == 1 else "mixed"
+        if method == "single" and len(disks) > 1:
+            method = "stripe"
+        # each group of drives must survive by itself: the weakest one counts
+        fail = min([can_fail(m, len(g)) for m, g in p["groups"]] or [0])
+        if len(kinds) > 1 and method != "stripe":
+            method = f"{len(kinds)} x {method}"
+        u, a = totals.get(name, (0, 0))
+        found.append(place(name, "ZFS", method, disks, u, a,
+                           "ok" if p["state"] == "ONLINE" else p["state"].lower(), p["note"], fail))
+
+    seen = set()
+    for kname, ways in holders.items():
+        node = ways[0][1][-1]
+        points = [m for m in node.get("mountpoints") or [node.get("mountpoint")] if m]
+        points = [m for m in points if m.startswith("/") and not m.startswith(
+            ("/boot", "/snap", "/var/snap", "/var/lib/docker", "/nix/store"))]
+        if not points or kname in seen or node["fstype"] in ("zfs_member", "swap", "squashfs"):
+            continue
+        point = min(points, key=len)
+        seen.add(kname)
+        try:
+            u, a = space(point)
+        except OSError:
+            continue
+        tops = list(dict.fromkeys(top for top, _ in ways))
+        method, state, note, states = "single", "ok", "", {}
+        raid = next((n for n in ways[0][1] if re.fullmatch(r"raid\d+|linear", n["type"])), None)
+        if raid:                           # Linux software RAID (md)
+            method, md = raid["type"], f"/sys/block/{raid['kname']}/md"
+            for top, path in ways:
+                part = path[path.index(raid) - 1]["kname"] if raid in path else top
+                s = read(f"{md}/dev-{part}/state")
+                states[top] = "faulty" if "faulty" in s else "spare" if s == "spare" else "ok"
+            if (read(f"{md}/degraded") or "0") != "0":
+                state = "degraded"
+            action = read(f"{md}/sync_action")
+            if action in ("recover", "resync", "reshape", "check"):
+                note = {"check": "Check in progress"}.get(action, "Repair in progress")
+        elif any("_rimage_" in n["name"] or "_rmeta_" in n["name"] for _, p in ways for n in p):
+            method = "LVM RAID"            # the level is only readable by the administrator
+        elif any(n["type"] == "lvm" for n in ways[0][1]):
+            method = "LVM" if len(tops) > 1 else "single"
+        if node["fstype"] == "btrfs":      # Btrfs makes its own RAID from several partitions
+            for uid in folder("/sys/fs/btrfs"):
+                parts = folder(f"/sys/fs/btrfs/{uid}/devices")
+                if kname not in parts:
+                    continue
+                seen.update(parts)
+                tops = list(dict.fromkeys(holders[x][0][0] for x in parts if x in holders))
+                level = next((x for x in folder(f"/sys/fs/btrfs/{uid}/allocation/data")
+                              if re.fullmatch(r"raid\w+|single|dup", x)), "single")
+                if len(parts) > 1 or level != "single":
+                    method = f"Btrfs {level}"
+                if any(read(f"/sys/fs/btrfs/{uid}/devinfo/{i}/missing") == "1"
+                       for i in folder(f"/sys/fs/btrfs/{uid}/devinfo")):
+                    state = "degraded"
+        used.update(tops)
+        disks = [dict(drives[t], state=states.get(t, "ok")) for t in tops if t in drives]
+        working = sum(1 for d in disks if d["state"] != "spare")
+        found.append(place("Main disk" if point == "/" else point, node["fstype"], method, disks,
+                           u, a, state, note,
+                           None if method != "LVM RAID" else -1))
+        if method.startswith("raid"):
+            found[-1]["can_fail"] = can_fail(method, working)
+    found.sort(key=lambda x: (x["name"] != "Main disk", x["name"].startswith("/"), x["name"]))
+    return {"places": found, "unused": [d for k, d in drives.items() if k not in used]}
+
+
+def storage_mac(space=space):
+    def plist(*a):
+        r = subprocess.run(["diskutil", *a], capture_output=True)
+        try:
+            return plistlib.loads(r.stdout)
+        except Exception:
+            return {}
+    whole = {d["DeviceIdentifier"]: d
+             for d in plist("list", "-plist", "physical").get("AllDisksAndPartitions", [])}
+    every = plist("list", "-plist").get("AllDisksAndPartitions", [])
+    sets = {}
+    for s in plist("appleRAID", "list", "-plist").get("AppleRAIDSets", []):
+        sets[s.get("BSD Name")] = s
+    info, found, used = {}, [], set()
+
+    def drive(top, state="ok"):
+        if top not in info:
+            i = plist("info", "-plist", top)
+            info[top] = {"id": top, "name": i.get("MediaName") or top, "state": "ok",
+                         "size": i.get("TotalSize") or whole.get(top, {}).get("Size", 0),
+                         "kind": "SSD" if i.get("SolidState") else "Drive"}
+        used.add(top)
+        return dict(info[top], state=state)
+
+    def add(point, fs, device):
+        top = re.match(r"disk\d+", device).group(0)
+        method, state, disks = "single", "ok", []
+        if top in sets:
+            s = sets[top]
+            method = {"Mirror": "raid1", "Stripe": "raid0"}.get(s.get("Level"), "Apple RAID")
+            state = "ok" if s.get("Status") == "Online" else str(s.get("Status")).lower()
+            for m in s.get("Members", []):
+                ok = m.get("MemberStatus", "Online") == "Online"
+                disks.append(drive(re.match(r"disk\d+", m.get("BSD Name") or "disk?0").group(0)
+                                   if m.get("BSD Name") else "?", "ok" if ok else "faulty"))
+        elif top in whole:
+            disks = [drive(top)]
+        else:
+            return                         # a disk image, not a real drive
+        try:
+            u, a = space(point)
+        except OSError:
+            return
+        main = point == "/System/Volumes/Data"
+        found.append(place("Main disk" if main else point, fs, method, disks, u, a, state))
+    for d in every:
+        points = [v.get("MountPoint", "") for v in d.get("APFSVolumes", [])]
+        points = [p for p in points if p == "/System/Volumes/Data" or p.startswith("/Volumes/")]
+        if points and d.get("APFSPhysicalStores"):
+            add(min(points, key=lambda p: p != "/System/Volumes/Data"), "APFS",
+                d["APFSPhysicalStores"][0]["DeviceIdentifier"])
+        for p in d.get("Partitions", []) + [d]:
+            if p.get("MountPoint", "").startswith("/Volumes/"):
+                add(p["MountPoint"], p.get("Content", ""), p["DeviceIdentifier"])
+    return {"places": found, "unused": [drive(t) for t in whole if t not in used]}
+
+
+STORAGE = {"t": 0, "data": {"places": [], "unused": []}}
+
+
+def storage():
+    """The storage of this computer, read again after 50 s (Mac: 5 min, diskutil is slow)."""
+    if time.time() - STORAGE["t"] < (300 if IS_MAC else 50):
+        return STORAGE["data"]
+
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def folder(path):
+        try:
+            return os.listdir(path)
+        except OSError:
+            return []
+
+    def tool(*cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return ""                      # no ZFS on this computer
+    try:
+        if IS_MAC:
+            data = storage_mac()
+        else:
+            data = storage_linux(
+                json.loads(tool("lsblk", "-J", "-b", "-o", "NAME,KNAME,TYPE,SIZE,FSTYPE,"
+                                "MOUNTPOINT,MOUNTPOINTS,MODEL,ROTA,TRAN")),
+                tool("zpool", "status", "-LP"),
+                tool("zfs", "list", "-Hp", "-d", "0", "-o", "name,used,avail"), read, folder)
+        STORAGE.update(data=data)
+    except Exception as e:                 # keep the last good data
+        print(f"{datetime.now():%F %T} no storage data: {e!r}", flush=True)
+    STORAGE["t"] = time.time()
+    return STORAGE["data"]
+
+
+def percent_full(p):
+    return p["used"] / max(1, p["used"] + p["free"]) * 100
+
+
+def storage_alerts(last):
+    """Tell once a day if a RAID is not healthy."""
+    for p in storage()["places"]:
+        key = "raid:" + p["name"]
+        if p["state"] == "ok":
+            last.pop(key, None)
+        elif time.time() - last.get(key, [0])[0] > 86400:
+            last[key] = [time.time(), 0]
+            bad = ", ".join(f"{d['name']} ({d['id']}): {d['state']}"
+                            for d in p["drives"] if d["state"] != "ok")
+            notify(f"RAID {p['name']} is {p['state']}", bad or p["method"],
+                   "Your data can be at risk. Check the drives.")
+            log_alert(f"RAID {p['name']} is {p['state']}. {bad}")
+
+
+CPU_MEMORY = {}
+
+
+def save_now(procs, swap, starts):
+    """Save the biggest apps and the busiest processes for the menu."""
+    me = pwd.getpwuid(os.getuid()).pw_name
+
+    def item(pr):
+        pid = pr["pid"]
+        ok = (pr["user"] in (me, str(os.getuid())) and pr["name"] not in PROTECTED
+              and pid >= 100 and pid in starts)
+        # the main program of an app, not one of its helpers
+        main = IS_MAC and procs.get(pr["ppid"], {}).get("app") != pr["app"] and re.match(
+            r"/((?!\.app/).)*\.app/Contents/MacOS/[^/]+$", pr["path"])
+        found = {"pid": pid, "name": pr["name"], "mem": pr["mem"], "cpu": pr["cpu"],
+                 "gpu": pr.get("gpu", 0), "main": bool(main), "app": pr["app"],
+                 "id": token(pid, starts[pid]) if ok else "",
+                 "ppid": pr["ppid"], "org": pr.get("org", ""), "up": pr["etime"], "th": pr["th"]}
+        # the other values only when they say something: now.json stays small
+        more = {"label": pr.get("label") if pr.get("label") != pr["name"] else "",
+                "user": pr["user"] if pr["user"] != me else "", "sid": pr.get("sid", 0),
+                "how": pr.get("how") if pr.get("how") != "p" else "", "ses": pr.get("ses"),
+                "args": pr.get("args"), "cwd": (pr.get("cwd") or "").replace(HOME, "~", 1)}
+        found.update((k, v) for k, v in more.items() if v)
+        return found
+    apps = []
+    for a in sorted(group_apps(procs).values(), key=lambda a: -a["mem"])[:10]:
+        rows = [{k: v for k, v in item(procs[p]).items() if k not in ("args", "cwd")}
+                for p in a["pids"]]
+        apps.append({"app": a["app"], "mem": a["mem"], "cpu": a["cpu"], "count": len(rows),
+                     "gpu": sum(r["gpu"] for r in rows),
+                     "procs": [r for r in rows if r["main"]][:3]
+                     + [r for r in rows if not r["main"]][:8]})
+    free = (float(run(["sysctl", "-n", "kern.memorystatus_level"]) or 0) if IS_MAC
+            else swap["free_percent"])
+    cfg, icons, gpu = load_config(), {}, None
+    if IS_MAC:
+        for pr in procs.values():
+            m = re.match(r"(/.*?/([^/]+)\.app)/", pr["path"])
+            if m and m.group(2) == pr["app"]:
+                icons.setdefault(pr["app"], m.group(1))
+        sim = next((x for x in SIMULATOR if os.path.isdir(x)), "")
+        if sim:
+            icons["Simulator"] = sim
+        icons["_exec"] = "/bin/ls"         # the icon of a program with no app
+    else:
+        icons = linux_icons(procs)
+        try:
+            g = run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total",
+                     "--format=csv,noheader,nounits"]).split("\n")[0].split(",")
+            gpu = {"use": float(g[0]), "mem": float(g[1]), "total": float(g[2])}
+        except (OSError, ValueError, IndexError):
+            pass
+    write_json(NOW, {"t": time.time(), "swap": swap, "free": free,
+                     "cpu": cpu_total(CPU_MEMORY), "machine": machine(), "gpu": gpu,
+                     "icons": icons, "all": [item(p) for p in procs.values()],
+                     "limits": {"proc": cfg["proc_mem_mb"], "app": cfg["app_mem_mb"],
+                                "ignore": cfg["ignore"]},
+                     "apps": apps, "busy": [dict(item(p), args="", cwd="") for p in sorted(
+                         procs.values(), key=lambda p: -p["cpu"])[:6] if p["cpu"] >= 1]})
+
+
+def saved():
+    """[(computer name, ssh address or "", data)]: this computer first."""
+    found = []
+    for host in [""] + load_config()["remotes"]:
+        name = host.split("@")[-1]
+        try:
+            with open(os.path.join(LOGDIR, f"now-{name}.json") if host else NOW) as f:
+                found.append((name or "This Mac", host, json.load(f)))
+        except (OSError, ValueError):
+            found.append((name or "This Mac", host, None))
+    return found
+
+
+def events(n):
+    """The last n alerts, newest first."""
+    try:
+        with open(EVENTS, "rb") as f:
+            f.seek(max(0, os.path.getsize(EVENTS) - 65536))
+            lines = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return []
+    found = []
+    for x in reversed(lines):
+        try:
+            found.append(json.loads(x))
+        except ValueError:
+            continue
+        if len(found) == n:
+            break
+    return found
+
+
+def menu():
+    """The text menu of the Hogwatch app (right click), as lines with sub-lines."""
+    def clean(s, n):
+        s = re.sub(r"\s+", " ", s)
+        return s if len(s) <= n else s[:n - 1] + "…"
+
+    def row(name, r, kids):
+        gpu = f"  GPU {fmt_mb(r['gpu'])}" if r["gpu"] else ""
+        return {"text": f"{clean(name, 24):<25}{fmt_mb(r['mem']):>8}{r['cpu']:>6.0f}%{gpu}",
+                "style": "row", "kids": kids}
+
+    def actions(p, pc):
+        if not p["id"]:
+            return [{"text": "System process: cannot be stopped here"}]
+        return [{"text": f"{text} {clean(p['name'], 40)} (PID {p['pid']})",
+                 "stop": {"pc": pc, "pid": p["pid"], "id": p["id"], "mode": mode}}
+                for text, mode in (("Quit", "quit"), ("Force quit", "force"))]
+
+    lines = []
+    for name, _, d in saved():
+        if lines:
+            lines.append({"text": "", "style": "line"})
+        if not d:
+            lines.append({"text": f"{name}: no data yet"})
+            continue
+        age = time.time() - d["t"]
+        old = f"{age:.0f} s ago" if age < 180 else f"OLD DATA, {age / 60:.0f} min ago"
+        lines += [{"text": name, "style": "title"},
+                  {"text": f"CPU {d['cpu']:.0f}%   memory free {d['free']:.0f}%   "
+                           f"swap {d['swap']['used'] / 1024:.1f} GB   ({old})", "style": "small"},
+                  {"text": "Most memory", "style": "small"}]
+        for a in d["apps"]:
+            if a["count"] == 1:
+                lines.append(row(a["app"], a, actions(a["procs"][0], name)))
+                continue
+            kids = [x for p in a["procs"] if p["main"] for x in actions(p, name)]
+            kids.append({"text": f"{a['count']} processes, biggest first:", "style": "small"})
+            kids += [row(f"{p['pid']} {p.get('label') or p['name']}", p, actions(p, name))
+                     for p in sorted(a["procs"], key=lambda p: -p["mem"])]
+            lines.append(row(a["app"], a, kids))
+        if d["busy"]:
+            lines.append({"text": "Most CPU", "style": "small"})
+            lines += [row(p.get("label") or p["name"], p, actions(p, name)) for p in d["busy"]]
+    last = events(1)
+    return {"alert": bool(last and time.time() - last[0]["t"] < 600),   # in the last 10 min
+            "home": PAGES["home"], "lines": lines,
+            "page": str(max(os.path.getmtime(os.path.join(PANEL, f)) for f in os.listdir(PANEL)))}
+
+
+def forget(path, pid):
+    """Take a stopped process out of the saved data, so that the menu does not show it."""
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return
+    d["busy"] = [p for p in d["busy"] if p["pid"] != pid]
+    d["all"] = [p for p in d.get("all", []) if p["pid"] != pid]
+    for a in d["apps"]:
+        for p in [p for p in a["procs"] if p["pid"] == pid]:
+            a["procs"].remove(p)
+            a["count"] -= 1
+            a["mem"] -= p["mem"]
+            a["cpu"] -= p["cpu"]
+    d["apps"] = [a for a in d["apps"] if a["count"] > 0 and a["procs"]]
+    write_json(path, d)
+
+
+def end(pid, ident, mode, host="here"):
+    """Stop one process from the menu. Returns "" or the reason why not."""
+    if mode not in ("quit", "force") or not re.fullmatch(r"[0-9a-f]{12}", ident):
+        return "Wrong command."
+    if host != "here":
+        if host not in load_config()["remotes"]:
+            return f"{host} is not in the settings."
+        try:
+            r = subprocess.run(["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                                host, f".local/bin/hogwatch end {pid} {ident} {mode}"],
+                               capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return "The other computer did not answer."
+        if r.returncode:
+            return (r.stdout + r.stderr).strip()[-200:] or "The command failed."
+        forget(os.path.join(LOGDIR, f"now-{host.split('@')[-1]}.json"), pid)
+        return ""
+    start = start_times(pid).get(pid)
+    if start is None:
+        forget(NOW, pid)
+        return ""                          # it has already ended
+    if token(pid, start) != ident:
+        return f"PID {pid} is a different process now. Nothing was stopped."
+    name = os.path.basename(run(["ps", "-o", "comm=", "-p", str(pid)]).strip())
+    if name in PROTECTED or pid < 100:
+        return f"{name} is a system process. Nothing was stopped."
+    try:
+        asked = False
+        if mode == "quit" and IS_MAC:      # ask an app the normal way: it can save its work
+            asked = run(["osascript", "-l", "JavaScript", "-e",
+                         'ObjC.import("AppKit"); var a = $.NSRunningApplication.'
+                         f'runningApplicationWithProcessIdentifier({pid}); '
+                         'a.isNil() ? false : a.terminate']).strip() == "true"
+        if not asked:
+            os.kill(pid, signal.SIGKILL if mode == "force" else signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return f"{name} belongs to another user. Nothing was stopped."
+    stop_at = time.time() + 6              # a time, not a count: ps is slow on a loaded Mac
+    while time.time() < stop_at:
+        state = run(["ps", "-o", "state=", "-p", str(pid)]).strip()
+        if not state or state.startswith("Z"):
+            forget(NOW, pid)
+            return ""
+        time.sleep(0.2)
+    return f"{name} (PID {pid}) still runs. Use Force quit."
+
+
+# ---------------------------------------------------------------- settings and jobs
+# what the Settings page can change: key -> (smallest, largest)
+LIMITS = {"app_mem_mb": (256, 1024 * 1024), "proc_mem_mb": (256, 1024 * 1024),
+          "cpu_percent": (10, 100), "cpu_samples": (1, 1440), "swap_used_percent": (10, 101),
+          "cooldown_min": (1, 1440)}
+
+
+def settings(key=None, value=None):
+    """The limits for alerts of this computer. With a key: change one of them."""
+    if key is not None:
+        low, high = LIMITS[key]
+        if not low <= int(value) <= high:
+            raise ValueError(f"Use a number from {low} to {high}.")
+        try:
+            with open(CONFIG) as f:
+                own = json.load(f)
+        except FileNotFoundError:
+            own = {}
+        own[key] = int(value)
+        write_json(CONFIG, own)
+    cfg = load_config()
+    return {k: cfg[k] for k in LIMITS}
+
+
+def settings_of(host, *change):
+    if change and (change[0] not in LIMITS or not str(change[1]).isdigit()):
+        raise ValueError("There is no such setting.")      # it becomes part of an SSH command
+    if not host:
+        return settings(*change)
+    r = subprocess.run(["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host,
+                        " ".join([".local/bin/hogwatch settings", *map(str, change)])],
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        raise ValueError(r.stderr.strip()[-200:] or "The other computer did not answer.")
+    return json.loads(r.stdout)
+
+
+def jobs_tool(*args):
+    """Ask the job router (hogwatch-run)."""
+    r = subprocess.run([os.path.join(HOME, ".local", "bin", "hogwatch-run"), *args],
+                       capture_output=True, timeout=45)
+    if r.returncode:
+        raise ValueError((r.stderr or r.stdout).decode(errors="replace").strip()[-300:]
+                         or "The job router did not answer.")
+    return r.stdout.decode(errors="replace")
+
+
+# ---------------------------------------------------------------- panel
+# The page that opens with a click on the menu bar icon. Only this Mac can
+# reach it, and each address starts with a secret key, so that no other web
+# page can read the data or stop a process.
+def desktop_get(host, path):
+    """Read from Glances on the other computer, through Tailscale."""
+    url = PAGES["desktop"]
+    with open(PASSWORD) as f:
+        key = base64.b64encode(b"hogwatch:" + f.read().strip().encode()).decode()
+    req = urllib.request.Request(f"{url}/api/5/{path}", headers={"Authorization": "Basic " + key})
+    with urllib.request.urlopen(req, timeout=6) as r:
+        return json.load(r)
+
+
+def temperatures(st):
+    """[[name, degrees, limit]] of the useful sensors only, the hottest part first."""
+    t = st.get("t") or {}
+    chip = [v for k, v in t.items() if "tdie" in k]        # Apple chip: CPU and GPU together
+    found = [["Chip, hottest", max(chip), 100], ["Chip, average", sum(chip) / len(chip), 100]
+             ] if chip else []
+    gpus = [g.get("n") for g in (st.get("g") or {}).values()]
+    for name, keys, limit in (("CPU", ["k10temp_tctl", "coretemp_package_id_0"], 88),
+                              ("GPU", gpus, 85), ("SSD", ["NAND CH0 temp"], 75),
+                              ("Disk 1", ["nvme_composite"], 75),
+                              ("Disk 2", ["nvme_composite_3"], 75),
+                              ("Battery", ["gas gauge battery"], 45)):
+        found += [[name, t[k], limit] for k in keys if k in t][:1]
+    return found
+
+
+class Data:
+    """The data for the panel. Each value is kept for a short time."""
+
+    def __init__(self):
+        self.kept, self.locks, self.cpu, self.token = {}, {}, {}, None
+        self.guard = threading.Lock()
+
+    def keep(self, key, seconds, make):
+        with self.guard:
+            lock = self.locks.setdefault(key, threading.Lock())
+        with lock:                         # two requests do not do the same work
+            t, value = self.kept.get(key, (0, None))
+            if time.time() - t > seconds:
+                value = make()
+                self.kept[key] = (time.time(), value)
+            return value
+
+    def live(self, host):
+        """CPU now: {"cpu": total, "pids": {pid: percent}} and quick totals."""
+        if not host:
+            pids = {}
+            for x in run(["ps", "-Ao", "pid=,pcpu="]).splitlines():
+                p = x.split()
+                pids[int(p[0])] = float(p[1])
+            return {"cpu": cpu_total(self.cpu), "pids": pids, "machine": machine()}
+        try:
+            procs = desktop_get(host, "processlist")["data"]
+            return {"cpu": desktop_get(host, "quicklook")["cpu"],
+                    "pids": {p["pid"]: p.get("cpu_percent") or 0.0 for p in procs}}
+        except Exception:                  # off, or no network: show the saved data
+            return {}
+
+    def computers(self):
+        """[(name, host, saved data, state)]"""
+        found = []
+        for name, host, d in saved():
+            if not d or "storage" not in d.get("machine", {}) or time.time() - d["t"] > 240:
+                state = "offline"
+            else:
+                lim, apps = d["limits"], {}
+                for p in d["all"]:
+                    apps[p["app"]] = apps.get(p["app"], 0) + p["mem"]
+                high = (any(percent_full(x) >= 92 or x["state"] != "ok"
+                            for x in d["machine"]["storage"]["places"]) or d["free"] < 10
+                        or any(m >= lim["app"] and a not in lim["ignore"]
+                               for a, m in apps.items()))
+                state = "high" if high else "ok"
+            found.append((name, host, d, state))
+        return found
+
+    def now(self, name):
+        pcs = self.computers()
+        out = {"computers": [{"name": n, "state": s} for n, _, _, s in pcs]}
+        name, host, d, _ = next((x for x in pcs if x[0] == name), pcs[0])
+        if not d or "storage" not in d.get("machine", {}):
+            return out
+        live = self.keep(("live", host), 4, lambda: self.live(host))
+        hide = ("args", "cwd", "up", "th", "how", "user", "ppid")    # details: see proc()
+        procs = [{k: v for k, v in p.items() if k not in hide} for p in d["all"]]
+        if live.get("pids"):               # new CPU numbers; ended processes go away
+            procs = [dict(p, cpu=live["pids"][p["pid"]]) for p in procs
+                     if p["pid"] in live["pids"]]
+        lim = d["limits"]
+        out.update(t=d["t"], cpu=live.get("cpu", d["cpu"]), swap=d["swap"]["used"], gpu=d["gpu"],
+                   machine=live.get("machine", d["machine"]), limits=lim, procs=procs,
+                   icons=sorted(self.icon_map(name)), alerts=self.alerts(host),
+                   details=self.keep(("details", name), 45, lambda: self.details(name)))
+        return out
+
+    @staticmethod
+    def jobs():
+        """Jobs, queues and rules, with the free memory and CPU of each computer."""
+        out = json.loads(jobs_tool("_panel"))
+        for name, host, d in saved()[:2]:
+            if d:
+                total = d["machine"]["total"] / 1024
+                out["desk" if host else "mac"] = {
+                    "cpu": d["cpu"], "free": d["free"] * total / 100, "total": total,
+                    "swap": d["swap"]["used"] / 1024, "gpu": d["gpu"], "t": d["t"]}
+        return out
+
+    @staticmethod
+    def settings():
+        out = {"computers": []}
+        for name, host, _ in saved():
+            try:
+                out["computers"].append({"name": name, "limits": settings_of(host)})
+            except Exception as e:
+                out["computers"].append({"name": name, "problem": str(e)})
+        return out
+
+    @staticmethod
+    def alerts(host):
+        remotes = [h.split("@")[-1] + ": " for h in load_config()["remotes"]]
+        found = []
+        for e in events(200):
+            title, where = e["title"], ""
+            for r in remotes * 2:          # twice: the hub can add the name again
+                if title.startswith(r):
+                    title, where = title[len(r):], r[:-2]
+            if title.startswith(HUB_NAME + ": "):      # the hub also watches this Mac
+                title, where = title[len(HUB_NAME) + 2:], ""
+            if where == host.split("@")[-1]:
+                found.append({"t": e["t"], "title": title, "more": f"{e['subtitle']} {e['body']}"})
+        return found[:5]
+
+    def hub(self, path, body=None):
+        head = {"Content-Type": "application/json"}
+        if self.token:
+            head["Authorization"] = self.token
+        req = urllib.request.Request(PAGES["home"] + "/api/collections/" + path, headers=head,
+                                     data=json.dumps(body).encode() if body else None)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r)
+
+    def system(self, name):
+        """The hub's entry for a computer. Logs in if necessary."""
+        for _ in range(2):                 # the second time with a new login
+            if not self.token:
+                with open(PASSWORD) as f:
+                    self.token = self.hub("users/auth-with-password", {
+                        "identity": "owner@hogwatch.local", "password": f.read().strip()})["token"]
+            for x in self.hub("systems/records?perPage=200")["items"]:
+                if x["name"] == (HUB_NAME if name == "This Mac" else name):
+                    return x
+            self.token = None              # login expired: the hub gives empty lists
+        raise ValueError("The history does not know this computer.")
+
+    def stats(self, system, kind, more="", **opt):
+        rule = f"system='{system['id']}' && type='{kind}'{more}"
+        return self.hub("system_stats/records?" + urllib.parse.urlencode(
+            {"perPage": 500, "sort": "created", "fields": "created,stats", "filter": rule,
+             "skipTotal": 1, **opt}))["items"]
+
+    def history(self, name, span):
+        kind, seconds, step = {"1h": ("1m", 3600, 60), "12h": ("10m", 43200, 600),
+                               "24h": ("20m", 86400, 1200), "1w": ("120m", 604800, 7200),
+                               "30d": ("480m", 2592000, 28800)}[span]
+        since = datetime.fromtimestamp(time.time() - seconds, timezone.utc)
+        items = self.stats(self.system(name), kind, f" && created>'{since:%Y-%m-%d %H:%M:%S}'")
+        out = {k: [] for k in ("t", "cpu", "mem", "gpu", "read", "write", "up", "down", "temp")}
+        for x in items:
+            at = datetime.fromisoformat(x["created"].replace("Z", "+00:00")).timestamp()
+            if out["t"] and at - out["t"][-1] > step * 3:  # computer was off: a gap, not a line
+                for k, v in out.items():
+                    v.append(v[-1] + step if k == "t" else None)
+            st = x["stats"]
+            gpu, io, net, heat = (list(st.get("g", {}).values()), st.get("dio", [0, 0]),
+                                  st.get("b", [0, 0]), temperatures(st))
+            for k, v in (("t", at), ("cpu", st["cpu"]), ("mem", st["mp"]),
+                         ("gpu", gpu[0].get("u", 0) if gpu else None), ("read", io[0]),
+                         ("write", io[1]), ("up", net[0]), ("down", net[1]),
+                         ("temp", heat[0][1] if heat else None)):
+                out[k].append(v)
+        return {"from": time.time() - seconds, "to": time.time(), **out}
+
+    def details(self, name):
+        """The newest values for the cards. Empty if the hub does not answer."""
+        try:
+            pc = self.system(name)
+            x = self.stats(pc, "1m", sort="-created", perPage=1)[0]
+        except Exception:
+            return {}
+        st = x["stats"]
+        gpu = list(st.get("g", {}).values())
+        return {"at": x["created"], "cores": st.get("cpus", []),
+                "uptime": pc["info"].get("u", 0),
+                "temps": temperatures(st), "gpu": gpu[0] if gpu else None,
+                "read": st.get("dio", [0, 0])[0], "write": st.get("dio", [0, 0])[1],
+                "up": st.get("b", [0, 0])[0], "down": st.get("b", [0, 0])[1]}
+
+    def proc(self, name, pid):
+        """All details of one process, for the panel: its parents, command line and folder."""
+        d = next((d for n, _, d in saved() if n == name), None)
+        by = {p["pid"]: p for p in (d or {}).get("all", [])}
+        if pid not in by:
+            raise KeyError("This process has ended.")
+        p = by[pid]
+        return {"pid": pid, "label": p.get("label", p["name"]), "name": p["name"],
+                "app": p["app"], "ppid": p.get("ppid"), "org": p.get("org", ""),
+                "how": p.get("how", ""), "ses": p.get("ses", ""), "cwd": p.get("cwd", ""),
+                "cmd": p.get("args", ""), "up": p.get("up", ""), "th": p.get("th", ""),
+                "user": p.get("user", ""), "chain": [[x, n] for x, n in chain_of(pid, by)]}
+
+    def icon_map(self, name):
+        """{program or origin name: (PNG or SVG file, source)} for one computer."""
+        def make():
+            host, d = next(((h, d) for n, h, d in saved() if n == name), ("", None))
+            icons = (d or {}).get("icons") or {}
+            if not host:                   # this Mac: made from the apps when asked
+                return {a: (os.path.join(ICONS, hashlib.sha256(p.encode()).hexdigest()[:16]
+                                         + ".png"), p) for a, p in icons.items()}
+            try:
+                with open(DESK_ICONS) as f:
+                    index = json.load(f)
+            except (OSError, ValueError):
+                index = {}
+            files = {a: index.get(host + " " + ref, [""])[0] for a, ref in icons.items()
+                     if isinstance(ref, str)}
+            return {a: (os.path.join(ICONS, f), "") for a, f in files.items() if f}
+        return self.keep(("icon-map", name), 30, make)
+
+    def icon(self, name, app):
+        """Path of a small icon file. Makes all missing Mac icons in one step."""
+        icons = self.icon_map(name)
+        if app not in icons:
+            return None
+
+        def make():
+            os.makedirs(ICONS, exist_ok=True)
+            missing = [x for f, src in icons.values() if src and not os.path.exists(f)
+                       for x in (src, f)]
+            if missing:
+                subprocess.run(["osascript", "-l", "JavaScript", "-e", ICON_SCRIPT] + missing,
+                               capture_output=True, timeout=60)
+            return True
+        if icons[app][1] and not os.path.exists(icons[app][0]):
+            self.keep(("icons",), 30, make)
+        return icons[app][0]
+
+
+ICON_SCRIPT = """
+ObjC.import('AppKit');
+function run(a) {
+  for (let i = 0; i < a.length; i += 2) {
+    const r = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+      null, 40, 40, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
+    $.NSGraphicsContext.saveGraphicsState;
+    $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(r));
+    $.NSWorkspace.sharedWorkspace.iconForFile(a[i]).drawInRectFromRectOperationFraction(
+      $.NSMakeRect(0, 0, 40, 40), $.NSZeroRect, 2, 1);
+    $.NSGraphicsContext.restoreGraphicsState;
+    r.representationUsingTypeProperties(4, $()).writeToFileAtomically(a[i + 1], true);
+  }
+}"""
+
+
+def serve_panel():
+    with open(PANEL_KEY) as f:
+        key = f.read().strip()
+    data = Data()
+    files = {"": ("index.html", "text/html"), "panel.js": ("panel.js", "text/javascript"),
+             "uPlot.js": ("uPlot.iife.min.js", "text/javascript"),
+             "uPlot.css": ("uPlot.min.css", "text/css"), "icons.js": ("icons.js", "text/javascript"),
+             "jobs.js": ("jobs.js", "text/javascript")}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = 30
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, body, kind="application/json"):
+            if not isinstance(body, bytes):
+                body = json.dumps(body).encode()
+            self.send_response(code)
+            for k, v in {"Content-Type": kind + ("" if "image" in kind else "; charset=utf-8"),
+                         "Content-Length": str(len(body)), "Cache-Control":
+                         "max-age=86400" if "image" in kind else "no-store",
+                         "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+                         "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' "
+                         "'unsafe-inline'; frame-ancestors 'none'"}.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def route(self):
+            """(page, options) or None if the request is not from the panel."""
+            u = urllib.parse.urlsplit(self.path)
+            p = u.path.split("/", 2)
+            if (self.headers.get("Host") != f"127.0.0.1:{PANEL_PORT}" or len(p) != 3
+                    or not hmac.compare_digest(p[1].encode(), key.encode())):
+                self.reply(403, {"problem": "Not allowed."})
+                return None
+            return p[2], dict(urllib.parse.parse_qsl(u.query))
+
+        def do_GET(self):
+            r = self.route()
+            if not r:
+                return
+            page, opt = r
+            try:
+                if page in files:
+                    with open(os.path.join(PANEL, files[page][0]), "rb") as f:
+                        self.reply(200, f.read(), files[page][1])
+                elif page == "menu":
+                    self.reply(200, menu())
+                elif page == "now":
+                    self.reply(200, data.now(opt.get("pc")))
+                elif page == "jobs":
+                    self.reply(200, data.keep("jobs", 3, lambda: data.jobs()))
+                elif page == "joblog":
+                    self.reply(200, {"log": jobs_tool("job", opt["id"], "log")[-60000:]})
+                elif page == "ask":
+                    self.reply(200, json.loads(jobs_tool("_ask", opt["cmd"][:2000])))
+                elif page == "settings":
+                    self.reply(200, data.keep("settings", 5, lambda: data.settings()))
+                elif page == "history":
+                    pc, span = opt["pc"], opt["span"]
+                    self.reply(200, data.keep(("history", pc, span), 50,
+                                              lambda: data.history(pc, span)))
+                elif page == "icon":
+                    path = data.icon(opt.get("pc", "This Mac"), opt["app"])
+                    if path and os.path.exists(path):
+                        with open(path, "rb") as f:
+                            self.reply(200, f.read(), "image/svg+xml" if path.endswith(".svg")
+                                       else "image/png")
+                    else:
+                        self.reply(404, {"problem": "No icon."})
+                elif page == "proc":
+                    try:
+                        self.reply(200, data.proc(opt["pc"], int(opt["pid"])))
+                    except KeyError as e:
+                        self.reply(404, {"problem": str(e.args[0])})
+                else:
+                    self.reply(404, {"problem": "No such page."})
+            except (BrokenPipeError, ConnectionResetError):
+                pass                       # the panel was closed
+            except Exception as e:
+                self.reply(500, {"problem": f"{type(e).__name__}: {e}"})
+
+        def do_POST(self):
+            r = self.route()
+            if not r:
+                return
+            try:
+                b = json.loads(self.rfile.read(min(10000, int(self.headers["Content-Length"]))))
+                hosts = {n: h for n, h, _ in saved()}
+                if r[0] == "stop":
+                    self.reply(200, {"problem": end(int(b["pid"]), str(b["id"]), b["mode"],
+                                                    hosts[b["pc"]] or "here")})
+                elif r[0] == "job" and b["do"] in ("cancel", "pause", "resume", "mac"):
+                    jobs_tool("job", str(b["id"]), b["do"])
+                    data.kept.pop("jobs", None)
+                    self.reply(200, {"problem": ""})
+                elif r[0] == "limit":
+                    jobs_tool("_limit", str(b["queue"]), str(int(b["n"])))
+                    data.kept.pop("jobs", None)
+                    self.reply(200, {"problem": ""})
+                elif r[0] == "settings":
+                    settings_of(hosts[b["pc"]], b["key"], int(b["value"]))
+                    data.kept.pop("settings", None)
+                    self.reply(200, {"problem": ""})
+                else:
+                    raise ValueError("No such page.")
+            except Exception as e:
+                self.reply(400, {"problem": f"{type(e).__name__}: {e}"})
+
+    http.server.ThreadingHTTPServer(("127.0.0.1", PANEL_PORT), Handler).serve_forever()
+
+
+def panel_thread():
+    try:
+        serve_panel()
+    except Exception as e:                 # the alerts and the text menu still work
+        print(f"{datetime.now():%F %T} no panel: {e!r}", flush=True)
+
+
+def daemon():
+    # Normal priority on purpose: with a low one, a loaded Mac gives this
+    # program no CPU time, and the alerts stop when they matter most.
+    try:             # alert key -> (time, size)
+        with open(SHOWN) as f:
+            last = json.load(f)
+    except (OSError, ValueError):
+        last = {}
+    hot = {}         # pid -> count of high-CPU samples in a row
+    hub = {}         # login and active alerts of the hub (desktop only)
+    try:
+        with open(HUB_ON) as f:
+            hub["on"] = set(json.load(f))
+    except (OSError, ValueError):
+        pass
+    past = {}        # (pid, name) -> [(time, memory)] in the growth window
+    print(f"{datetime.now():%F %T} hogwatch daemon started", flush=True)
+    if IS_MAC:
+        threading.Thread(target=panel_thread, daemon=True).start()
+    while True:
+        cfg = load_config()
+        try:
+            starts = start_times()         # before the sample: a reused PID cannot match
+            save_now(*check(cfg, last, hot, past), starts)
+            storage_alerts(last)
+            write_json(SHOWN, {k: v for k, v in last.items() if time.time() - v[0] < 86400})
+            if IS_MAC:
+                remote_alerts(cfg)
+            else:
+                hub_alerts(hub)
+        except Exception as e:  # keep running whatever happens
+            print(f"{datetime.now():%F %T} error: {e!r}", flush=True)
+        time.sleep(cfg["interval_sec"])
+
+
+def should_alert(key, size, cfg, last):
+    now = time.time()
+    if key in last:
+        t, s = last[key]
+        grew = size >= s * (1 + cfg["regrow_percent"] / 100)
+        if now - t < cfg["cooldown_min"] * 60 and not grew:
+            return False
+    last[key] = (now, size)
+    return True
+
+
+def growth(cfg, procs, past, now):
+    """Yield (process, old size, minutes) for memory that keeps growing."""
+    for key in [k for k in past if k[0] not in procs or procs[k[0]]["name"] != k[1]]:
+        del past[key]
+    window = cfg["grow_window_min"] * 60
+    for pr in procs.values():
+        h = past.setdefault((pr["pid"], pr["name"]), [])
+        h.append((now, pr["mem"]))
+        while now - h[0][0] > window:
+            h.pop(0)
+        if h[-1][0] - h[0][0] < window * 0.8:
+            continue                       # not enough history yet
+        old, grew = h[0][1], pr["mem"] - h[0][1]
+        if (len(h) < 12 or grew < cfg["grow_mb"]
+                or pr["mem"] < old * (1 + cfg["grow_percent"] / 100)):
+            continue
+        # One jump is not a leak: compare the averages of six equal parts. No
+        # part may drop much, and two steps together may not be most of the growth.
+        n = len(h)
+        avg = [sum(m for _, m in h[i * n // 6:(i + 1) * n // 6])
+               / (((i + 1) * n // 6) - i * n // 6) for i in range(6)]
+        step = [y - x for x, y in zip(avg, avg[1:])]
+        total = avg[-1] - avg[0]
+        if (total >= 0.6 * grew and min(step) >= -0.1 * total
+                and max(x + y for x, y in zip(step, step[1:])) <= 0.7 * total):
+            yield pr, old, (now - h[0][0]) / 60
+
+
+def copies(cfg, procs):
+    """Yield (name, processes) for programs with too many copies."""
+    groups = {}
+    for pr in procs.values():
+        # Helpers inside an app (Chrome) are normal; "python" also lives in an .app.
+        if ".app/" in pr["path"] and pr["app"] != "Python":
+            continue
+        groups.setdefault(pr["name"], []).append(pr)
+    for name, prs in groups.items():
+        if len(prs) >= cfg["copies"] and sum(p["mem"] for p in prs) >= cfg["copies_mem_mb"]:
+            yield name, sorted(prs, key=lambda p: -p["mem"])
+
+
+def check(cfg, last, hot, past):
+    procs, swap = sample()
+    ignore = set(cfg["ignore"])
+    apps = group_apps(procs)
+    swap_txt = f"swap {swap['used'] / 1024:.1f}/{swap['total'] / 1024:.0f} GB"
+
+    # 1. whole apps (Chrome with 50 helpers is one app)
+    for a in sorted(apps.values(), key=lambda a: -a["mem"]):
+        if a["mem"] < cfg["app_mem_mb"] or a["app"] in ignore:
+            continue
+        if should_alert("app:" + a["app"], a["mem"], cfg, last):
+            big = procs[a["pids"][0]]
+            notify(f"Memory: {a['app']} uses {fmt_mb(a['mem'])}",
+                   f"{len(a['pids'])} processes · {swap_txt}",
+                   f"Biggest: {big['name']} PID {big['pid']} {fmt_mb(big['mem'])}. "
+                   f"Run: hogwatch quit \"{a['app']}\"")
+            log_alert(describe_app(a, procs) + f"\n  {swap_txt}")
+
+    # 2. single big processes
+    for pr in procs.values():
+        if pr["mem"] < cfg["proc_mem_mb"] or pr["name"] in ignore or pr["app"] in ignore:
+            continue
+        if should_alert(f"pid:{pr['pid']}", pr["mem"], cfg, last):
+            notify(f"Memory: {pr['name']} uses {fmt_mb(pr['mem'])}",
+                   f"PID {pr['pid']} · {pr['app']} · up {pr['etime']}",
+                   f"CPU {pr['cpu']:.0f}%, {swap_txt}. Run: hogwatch info {pr['pid']}")
+            log_alert(describe_proc(pr, procs))
+
+    # 3. CPU that stays high
+    for pid in list(hot):
+        if pid not in procs:
+            del hot[pid]
+    for pr in procs.values():
+        if pr["name"] in ignore or pr["app"] in ignore:
+            continue
+        if pr["cpu"] >= cfg["cpu_percent"]:
+            hot[pr["pid"]] = hot.get(pr["pid"], 0) + 1
+        else:
+            hot.pop(pr["pid"], None)
+        if hot.get(pr["pid"], 0) == cfg["cpu_samples"]:
+            if should_alert(f"cpu:{pr['pid']}", pr["cpu"], cfg, last):
+                mins = cfg["cpu_samples"] * cfg["interval_sec"] / 60
+                notify(f"CPU: {pr['name']} at {pr['cpu']:.0f}%",
+                       f"PID {pr['pid']} · {pr['app']} · for {mins:.0f}+ min",
+                       f"Memory {fmt_mb(pr['mem'])}. Run: hogwatch info {pr['pid']}")
+                log_alert("HIGH CPU\n" + describe_proc(pr, procs))
+
+    # 4. memory that keeps growing
+    for pr, old, mins in growth(cfg, procs, past, time.time()):
+        if pr["name"] in ignore or pr["app"] in ignore:
+            continue
+        if should_alert(f"grow:{pr['pid']}", pr["mem"], cfg, last):
+            notify(f"Memory grows: {pr['name']} is now {fmt_mb(pr['mem'])}",
+                   f"PID {pr['pid']} · {pr['app']} · up {pr['etime']}",
+                   f"It was {fmt_mb(old)} {mins:.0f} min ago. Run: hogwatch info {pr['pid']}")
+            log_alert(f"MEMORY GROWS from {fmt_mb(old)} in {mins:.0f} min\n"
+                      + describe_proc(pr, procs))
+
+    # 5. too many copies of one program
+    for name, prs in copies(cfg, procs):
+        if name in ignore:
+            continue
+        if should_alert(f"copies:{name}", len(prs), cfg, last):
+            total = sum(p["mem"] for p in prs)
+            notify(f"{len(prs)} copies of {name}", f"{fmt_mb(total)} together · {swap_txt}",
+                   f"Biggest: PID {prs[0]['pid']} {fmt_mb(prs[0]['mem'])}. "
+                   f"Run: hogwatch info {prs[0]['pid']}")
+            log_alert(f"TOO MANY COPIES: {len(prs)} of {name}, {fmt_mb(total)} together\n"
+                      + "\n".join(f"    PID {p['pid']:>6}  {fmt_mb(p['mem']):>8}  up {p['etime']:>11}"
+                                  f"  parent {procs.get(p['ppid'], {}).get('name', '?')}"
+                                  for p in prs[:8]))
+
+    # 6. the computer has almost no free memory
+    if swap.get("free_percent", 100) < cfg["mem_free_percent"]:
+        if should_alert("free", 100 - swap["free_percent"], cfg, last):
+            top3 = sorted(apps.values(), key=lambda a: -a["mem"])[:3]
+            names = ", ".join(f"{a['app']} {fmt_mb(a['mem'])}" for a in top3)
+            notify("Memory almost full", f"{swap['free_percent']:.0f}% free", f"Top: {names}")
+            log_alert(f"MEMORY {swap['free_percent']:.0f}% free\n"
+                      + "\n".join(describe_app(a, procs) for a in top3))
+
+    # 7. swap almost full -> name the top 3 apps
+    if swap["total"] and swap["used"] / swap["total"] * 100 >= cfg["swap_used_percent"]:
+        if should_alert("swap", swap["used"], cfg, last):
+            top3 = sorted(apps.values(), key=lambda a: -a["mem"])[:3]
+            names = ", ".join(f"{a['app']} {fmt_mb(a['mem'])}" for a in top3)
+            notify("Swap almost full - Mac will lag", swap_txt, f"Top: {names}")
+            log_alert(f"SWAP {swap_txt}\n" +
+                      "\n".join(describe_app(a, procs) for a in top3))
+    return procs, swap
+
+
+# ---------------------------------------------------------------- CLI
+def show(n):
+    procs, swap = sample()
+    apps = sorted(group_apps(procs).values(), key=lambda a: -a["mem"])
+    print(f"Swap used {swap['used'] / 1024:.1f} of {swap['total'] / 1024:.0f} GB\n")
+    print(f"{'APP':<32}{'MEMORY':>10}{'SWAPPED':>10}{'CPU':>7}{'PROCS':>7}  BIGGEST PID")
+    for a in apps[:n]:
+        print(f"{a['app'][:31]:<32}{fmt_mb(a['mem']):>10}{fmt_mb(a['cmprs']):>10}"
+              f"{a['cpu']:>6.0f}%{len(a['pids']):>7}  {a['pids'][0]}")
+    print(f"\n{'PID':>7}  {'PROCESS':<34}{'MEMORY':>10}{'CPU':>7}{'UP':>13}  APP")
+    for pr in sorted(procs.values(), key=lambda p: -p["mem"])[:n]:
+        print(f"{pr['pid']:>7}  {pr['name'][:33]:<34}{fmt_mb(pr['mem']):>10}"
+              f"{pr['cpu']:>6.0f}%{pr['etime']:>13}  {pr['app']}")
+    print("\nhogwatch info PID | hogwatch kill PID | hogwatch quit \"App\"")
+
+
+def kill(pid, force):
+    procs, _ = sample()
+    pr = procs.get(pid)
+    if not pr:
+        sys.exit(f"No process with PID {pid}.")
+    print(describe_proc(pr, procs))
+    if pr["name"] in PROTECTED or pid < 100:
+        sys.exit(f"\n{pr['name']} is a system process. hogwatch will not stop it.")
+    if input(f"\nStop {pr['name']} (PID {pid})? [y/N] ").strip().lower() != "y":
+        sys.exit("Not stopped.")
+    os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+    for _ in range(30):
+        time.sleep(0.1)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            sys.exit("Stopped.")
+    print("Still running. Use: hogwatch kill", pid, "-9")
+
+
+def quit_app(name):
+    if not IS_MAC:
+        sys.exit("quit works only on macOS. Use: hogwatch kill PID")
+    script = f'tell application "{name}" to quit'
+    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    print(r.stderr.strip() or f"Asked {name} to quit.")
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] == "-n":
+        show(int(a[1]) if len(a) > 1 else 12)
+    elif a[0] == "daemon":
+        daemon()
+    elif a[0] in ("run", "jobs", "job"):  # the job queue is a separate program
+        prog = os.path.join(HOME, ".local", "bin", "hogwatch-run")
+        os.execv(prog, [prog] + a)
+    elif a[0] == "info" and len(a) > 1:
+        procs, _ = sample()
+        pid = int(a[1])
+        print(describe_proc(procs[pid], procs) if pid in procs else "No such PID.")
+        if pid in procs:
+            app = group_apps(procs)[procs[pid]["app"]]
+            print("\n" + describe_app(app, procs))
+    elif a[0] == "kill" and len(a) > 1:
+        kill(int(a[1]), "-9" in a)
+    elif a[0] == "quit" and len(a) > 1:
+        quit_app(" ".join(a[1:]))
+    elif a[0] == "settings" and len(a) in (1, 3):
+        try:
+            print(json.dumps(settings(*a[1:])))
+        except (KeyError, ValueError) as e:
+            sys.exit(f"Not changed: {e}")
+    elif a[0] == "end" and len(a) in (4, 5) and a[1].isdigit():
+        problem = end(int(a[1]), *a[2:])
+        if problem:
+            if IS_MAC:
+                subprocess.run(["osascript", "-e", "on run a", "-e", "display notification "
+                                "(item 1 of a) with title \"Hogwatch did not stop it\"",
+                                "-e", "end run", problem], capture_output=True)
+            sys.exit(problem)
+    elif a[0] == "icon-data":             # the Mac asks for app icons (names on stdin)
+        print(json.dumps(icon_data(json.load(sys.stdin))))
+    elif a[0] == "alerts":
+        os.system(f"tail -n 60 '{ALERTLOG}'" if os.path.exists(ALERTLOG)
+                  else "echo 'No alerts yet.'")
+    elif a[0] == "open":
+        page = PAGES.get(a[1] if len(a) > 1 else "home")
+        if not page:
+            sys.exit("Use: hogwatch open [desktop]")
+        print(page)
+        if IS_MAC:
+            subprocess.run(["open", "-a", "Google Chrome", page])
+    elif a[0] == "test":
+        notify("hogwatch test", "notifications work", "You will see alerts like this.")
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

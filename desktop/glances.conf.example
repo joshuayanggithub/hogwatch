@@ -1,0 +1,21 @@
+# Hogwatch: process data of this computer. Localhost only; Tailscale serve gives remote access.
+[global]
+refresh=5
+idle_refresh_factor=1
+[outputs]
+bind_address=127.0.0.1
+port=61208
+username=hogwatch
+password=<hash of your password>
+jwt_secret_key=<long random text>
+webui_allowed_hosts=localhost,127.0.0.1,linux-box.example.ts.net
+api_doc=False
+max_processes_display=50
+[processcount]
+refresh=10
+[ip]
+disable=True
+[cloud]
+disable=True
+[wifi]
+disable=True

@@ -1,0 +1,16 @@
+[Unit]
+Description=Hogwatch job queue (Pueue)
+
+[Service]
+ExecStart=%h/.local/bin/pueued -vv
+Restart=on-failure
+# Limits for all jobs together, so that the other services stay fast.
+# CPUQuota does not work in a user service on this computer: use 10 of the 12 threads.
+CPUAffinity=0-9
+Nice=10
+MemoryHigh=48G
+MemoryMax=56G
+OOMPolicy=continue
+
+[Install]
+WantedBy=default.target

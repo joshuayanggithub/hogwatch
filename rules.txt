@@ -1,0 +1,19 @@
+# Hogwatch: where each heavy command runs. One rule on each line:
+#   queue | command starts, separated by commas | reason
+# Queues: mac (one at a time), cpu and gpu (on the desktop), here (at once, no queue).
+# The first rule that matches wins, but a "mac" rule anywhere in the command wins over all.
+# A project can have its own file ".hogwatch" with the same lines, which are read first, and:
+#   setup | npm ci          a command that runs before each job on the desktop
+#   copy | .env             a secret or ignored file that is copied too
+
+mac | xcodebuild, xcrun, xctrace, swift, swiftc, simctl, codesign, notarytool, productbuild, hdiutil, fastlane, pod, tuist, xcodegen | Xcode and Apple tools run only on a Mac
+mac | osascript, screencapture, cua-driver, cliclick | it controls this Mac
+
+gpu | nvidia-smi, torchrun, accelerate, deepspeed, vllm, llamafactory-cli | it needs the NVIDIA GPU
+
+cpu | npm run build, npm run test, npm test, npm ci, npm install, npx vite, npx vitest, npx jest, npx tsc, npx playwright, npx next, npx webpack, npx eslint | web builds and tests run on the desktop
+cpu | vite, vitest, jest, tsc, playwright, webpack, eslint | web builds and tests run on the desktop
+cpu | pytest, python, python3, uv, tox, ruff, mypy | Python work runs on the desktop
+cpu | ffmpeg, ffprobe, HandBrakeCLI | video work runs on the desktop
+cpu | cargo, make, cmake, ninja, gcc, g++, clang | Linux can build this
+cpu | wget, yt-dlp, aria2c | large downloads go to the desktop

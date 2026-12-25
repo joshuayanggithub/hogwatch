@@ -1,0 +1,14 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Hogwatch demo</title><style>
+*{box-sizing:border-box}body{margin:0;height:100vh;overflow:hidden;background:linear-gradient(150deg,#27364d,#5b5f86 45%,#c07f6d);font:13px -apple-system,Inter,"Helvetica Neue",Arial,sans-serif;color:#fff}
+#bar{height:28px;background:#0000004d;display:flex;justify-content:flex-end;align-items:center;gap:16px;padding:0 14px;font-weight:500}#hog{display:flex;gap:5px;align-items:center;padding:2px 7px;border-radius:5px}#hog.on{background:#ffffff40}
+#panel{position:absolute;top:33px;right:60px;width:360px;height:640px;border-radius:12px;overflow:hidden;box-shadow:0 14px 44px #0007;background:#fff;opacity:0;pointer-events:none}#panel.on{opacity:1;pointer-events:auto}
+iframe{border:0;width:100%;height:100%;display:block}
+#win{position:absolute;left:60px;top:52px;width:980px;height:630px;border-radius:11px;overflow:hidden;box-shadow:0 24px 70px #0009;background:#fff;opacity:0;transform:scale(.96);transition:.18s;pointer-events:none}#win.on{opacity:1;transform:none;pointer-events:auto}
+#top{height:28px;background:#ececec;display:flex;align-items:center;gap:8px;padding-left:12px;color:#444;font-weight:600;position:relative}#top i{width:12px;height:12px;border-radius:6px}#top b{position:absolute;inset:0;text-align:center;line-height:28px}
+#win iframe{height:602px}#mouse{position:absolute;left:560px;top:420px;width:20px;z-index:99;pointer-events:none;filter:drop-shadow(0 1px 2px #0008)}
+</style></head><body>
+<div id="bar"><span id="hog"><svg width="13" height="15" viewBox="0 0 44 62" fill="none" stroke="#fff" stroke-width="5"><path d="M22 59C8 59 3 48 3 38c0-10 7-14 11-21 3 4 5 7 6 11C27 22 27 12 25 3c12 9 16 22 16 35 0 11-6 21-19 21z"/></svg><span id="cpu">52%</span></span><span>Fri 25 Dec&nbsp; 14:06</span></div>
+<div id="panel"></div>
+<div id="win"><div id="top"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><b>Hogwatch</b></div></div>
+<svg id="mouse" viewBox="0 0 20 28"><path d="M2 1v20l5-4 3.6 8.4 3.6-1.6L10.700 15.600H17z" fill="#000" stroke="#fff" stroke-width="1.6"/></svg>
+</body></html>
