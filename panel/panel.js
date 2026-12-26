@@ -156,7 +156,7 @@ function swapPart(m, used) {
   const who = (now.squeezed || []).map(([k, mb]) => `${esc(k)} ${size(mb)}`).join(', '), main = m.storage.places[0];
   return `<div class="kv"><b>Swap</b><b class="${high ? 'flag' : ''}">${high ? '⚠ ' : ''}${size(swap)}</b></div>`
     + `<div class="bar split" role="img" aria-label="RAM ${size(used)} of ${ram} used, swap ${size(swap)}"><i ${w(used)}></i><i class="free" ${w(Math.max(0, m.total - used))}></i><i class="over" ${w(swap)}></i></div>`
-    + `<div class="ends lab"><span ${w(m.total)}>RAM, ${ram}</span><span>on the disk, slow</span></div>`
+    + `<div class="ends lab"><span>RAM, ${ram}</span><span>on the disk, slow</span></div>`
     + `<div class="lab say">Swap is memory that does not fit in the RAM, so the ${mac ? 'Mac' : 'computer'} puts it on the disk.${mac && main ? ` It grows until the disk is full: ${disk(main.free)} left.` : ''}${limit ? ` Your limit: ${size(limit)}.` : ''}</div>`
     + (who ? `<div class="lab say">Most is from: ${who} (compressed or in swap).</div>` : '');
 }
