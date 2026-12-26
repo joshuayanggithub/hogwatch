@@ -56,6 +56,7 @@ Xcode builds stay on the Mac. Web builds, Python and video go to the Linux compu
 - [Setup](docs/setup.md): what you need, step by step
 - [How it works](docs/how-it-works.md): the parts, the data, safety
 - [Jobs](docs/jobs.md): the router and its rules
+- [Disk and swap](docs/space.md): limits, a note to your coding agents, and moving old files away
 - [Demo](demo/README.md): invented data, and how the pictures are made
 
 Built on [Beszel](https://github.com/henrygd/beszel), [Glances](https://github.com/nicolargo/glances), [Pueue](https://github.com/Nukesor/pueue), [uPlot](https://github.com/leeoniya/uPlot) and [Simple Icons](https://simpleicons.org). A personal project, made with Claude Code. The pictures use invented data.

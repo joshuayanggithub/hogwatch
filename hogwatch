@@ -32,6 +32,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -72,6 +73,7 @@ HUB_NAME = SITE.get("mac_name", "MacBook Air")  # name of this Mac in the hub
 HUB_ON = os.path.join(LOGDIR, "hub-on.json")    # machine alerts that are active now
 SHOWN = os.path.join(LOGDIR, "shown.json")      # alerts already shown, kept over a restart
 NOW = os.path.join(LOGDIR, "now.json")          # last measurement, for the menu
+LOW = os.path.join(LOGDIR, "low.txt")           # disk or swap is low: what the hook tells the agents
 
 DEFAULTS = {
     "interval_sec": 60,
@@ -79,7 +81,10 @@ DEFAULTS = {
     "app_mem_mb": 5120,         # one app (all its helpers together) -> alert
     "cpu_percent": 90,          # one process above this ...
     "cpu_samples": 4,           # ... for this many checks in a row (4 x 60 s) -> alert
-    "swap_used_percent": 85,    # swap almost full -> alert
+    "swap_used_percent": 85,    # Linux: swap almost full -> alert
+    "swap_used_gb": 20,         # Mac: swap uses more than this -> alert (macOS makes swap larger
+                                # when it needs more, so a percentage says nothing there)
+    "disk_free_gb": 10,         # less free space on the main disk -> alert
     "cooldown_min": 30,         # do not repeat the same alert sooner ...
     "regrow_percent": 25,       # ... unless it grew by this much
     "grow_window_min": 30,      # memory that keeps growing: in this time ...
@@ -1476,6 +1481,7 @@ def end(pid, ident, mode, host="here"):
 # what the Settings page can change: key -> (smallest, largest)
 LIMITS = {"app_mem_mb": (256, 1024 * 1024), "proc_mem_mb": (256, 1024 * 1024),
           "cpu_percent": (10, 100), "cpu_samples": (1, 1440), "swap_used_percent": (10, 101),
+          "swap_used_gb": (1, 1000), "disk_free_gb": (1, 10000),
           "cooldown_min": (1, 1440)}
 
 
@@ -1493,7 +1499,7 @@ def settings(key=None, value=None):
         own[key] = int(value)
         write_json(CONFIG, own)
     cfg = load_config()
-    return {k: cfg[k] for k in LIMITS}
+    return {k: cfg[k] for k in LIMITS if k != ("swap_used_percent" if IS_MAC else "swap_used_gb")}
 
 
 def settings_of(host, *change):
@@ -2076,14 +2082,55 @@ def check(cfg, last, hot, past):
                       + "\n".join(describe_app(a, procs) for a in top3))
 
     # 7. swap almost full -> name the top 3 apps
-    if swap["total"] and swap["used"] / swap["total"] * 100 >= cfg["swap_used_percent"]:
+    much = (swap["used"] >= cfg["swap_used_gb"] * 1024 if IS_MAC else
+            swap["total"] and swap["used"] / swap["total"] * 100 >= cfg["swap_used_percent"])
+    if much:
         if should_alert("swap", swap["used"], cfg, last):
             top3 = sorted(apps.values(), key=lambda a: -a["mem"])[:3]
             names = ", ".join(f"{a['app']} {fmt_mb(a['mem'])}" for a in top3)
-            notify("Swap almost full - Mac will lag", swap_txt, f"Top: {names}")
+            notify("Swap uses a lot - the computer will lag", swap_txt, f"Top: {names}")
             log_alert(f"SWAP {swap_txt}\n" +
                       "\n".join(describe_app(a, procs) for a in top3))
+
+    # 8. the main disk is almost full. On a Mac the swap is on this disk too.
+    free = shutil.disk_usage(HOME).free / 1e9
+    if free < cfg["disk_free_gb"] and should_alert("disk", 1 / max(free, 0.01), cfg, last):
+        notify("Disk almost full", f"{free:.1f} GB free",
+               f"{swap_txt}, on the same disk" if IS_MAC else "See: hogwatch space")
+        log_alert(f"DISK {free:.1f} GB free, {swap_txt}")
+    if IS_MAC:
+        tell_agents(low_note(cfg, free, swap["used"] / 1024, os.path.exists(LOW)))
     return procs, swap
+
+
+def low_note(cfg, free, swap, was=False):
+    """What an agent must know and do when disk or swap is low; "" if all is well."""
+    more = 1.2 if was else 1               # a little better is not yet well
+    if free >= cfg["disk_free_gb"] * more and swap < cfg["swap_used_gb"] / more:
+        return ""
+    to = SITE.get("archive")
+    return (
+        f"Hogwatch: this Mac has {free:.1f} GB of disk space free (limit: {cfg['disk_free_gb']} GB) and uses {swap:.1f} GB "
+        f"of swap (limit: {cfg['swap_used_gb']} GB). macOS keeps swap on this disk. If the disk is full, programs stop. "
+        "Do this before the next build, simulator or other heavy command:\n"
+        "1. Stop the builds, simulators, servers and helpers that this session started and does not need now.\n"
+        "2. Delete old build files and temporary files that this session made and does not need.\n"
+        + ("3. Large files that are important but not in use: `hogwatch move PATH` copies them to the other computer, "
+           "compares every file, and only then removes them here. Use it for files that this session made, "
+           "or that the user agreed to move.\n" if to else "")
+        + "Do not delete or move anything else: another session can use a folder that looks old. "
+        "`hogwatch space` lists large folders. Show the user what could go, and ask. "
+        "Tell the user in one line what you did.\n")
+
+
+def tell_agents(note):
+    if not note:
+        if os.path.exists(LOW):
+            os.remove(LOW)
+        return
+    with open(LOW + ".tmp", "w") as f:
+        f.write(note)
+    os.replace(LOW + ".tmp", LOW)
 
 
 # ---------------------------------------------------------------- CLI
@@ -2136,7 +2183,7 @@ def main():
         show(int(a[1]) if len(a) > 1 else 12)
     elif a[0] == "daemon":
         daemon()
-    elif a[0] in ("run", "jobs", "job"):  # the job queue is a separate program
+    elif a[0] in ("run", "jobs", "job", "space", "move", "moved"):  # a separate program
         prog = os.path.join(HOME, ".local", "bin", "hogwatch-run")
         os.execv(prog, [prog] + a)
     elif a[0] == "info" and len(a) > 1:

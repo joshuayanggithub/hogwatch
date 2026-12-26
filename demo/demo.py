@@ -30,9 +30,9 @@ begin = time.time()
 stopped = set()
 limits = {"mac": 1, "cpu": 2, "gpu": 1}
 alerts = {"This Mac": {"app_mem_mb": 5120, "proc_mem_mb": 2048, "cpu_percent": 90, "cpu_samples": 4,
-                       "swap_used_percent": 85, "cooldown_min": 30},
+                       "disk_free_gb": 10, "swap_used_gb": 20, "cooldown_min": 30},
           "linux-box": {"app_mem_mb": 32768, "proc_mem_mb": 16384, "cpu_percent": 90, "cpu_samples": 4,
-                        "swap_used_percent": 85, "cooldown_min": 30}}
+                        "disk_free_gb": 10, "swap_used_percent": 85, "cooldown_min": 30}}
 
 
 def wave(low, high, speed=1.0, shift=0.0, t=None):

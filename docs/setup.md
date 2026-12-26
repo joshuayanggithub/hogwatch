@@ -21,7 +21,8 @@ Make `~/.config/hogwatch/site.json` on **both** computers, with mode 600:
   "history": "https://linux-box.example.ts.net:8090",
   "live": "https://linux-box.example.ts.net:61208",
   "mac_name": "MacBook Air",
-  "big_disk": "/mnt/data"
+  "big_disk": "/mnt/data",
+  "archive": "/mnt/raid/from-mac"
 }
 ```
 
@@ -32,6 +33,7 @@ Make `~/.config/hogwatch/site.json` on **both** computers, with mode 600:
 | `live` | address of Glances |
 | `mac_name` | name of the Mac in the Beszel hub |
 | `big_disk` | a Linux folder with much free space, for the copies of job folders |
+| `archive` | Folder on the Linux computer for `hogwatch move`; see [Disk and swap](space.md) |
 
 ## 2. Linux
 
@@ -70,6 +72,7 @@ Edit the files here and run `./deploy.sh` again. The app loads a new version of 
 |---|---|
 | `python3 -I tests/rules.py` | alert rules, with made-up data |
 | `python3 -I tests/route.py` | where commands go, and why |
+| `python3 -I tests/space.py` | the note for a full disk, and `hogwatch move` with made-up files |
 | `python3 -I tests/hook.py` | when the Claude Code hook speaks |
 | `python3 -I tests/storage.py` | storage and RAID detection, with sample data |
 | `python3 -I tests/names.py` | names, origins, sessions, and the removal of secrets (`--fast` leaves out the real measurement) |

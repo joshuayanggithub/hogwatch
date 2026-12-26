@@ -276,7 +276,7 @@ const post = (path, data) => get(path, {method: 'POST', headers: {'Content-Type'
 const LIMIT = [
   ['app_mem_mb', 'One app uses more than', 'GB', 1024], ['proc_mem_mb', 'One process uses more than', 'GB', 1024],
   ['cpu_percent', 'One process uses more CPU than', '%', 1], ['cpu_samples', '… for this many minutes', 'min', 1],
-  ['swap_used_percent', 'Swap is fuller than', '%', 1], ['cooldown_min', 'Do not repeat an alert for', 'min', 1]];
+  ['disk_free_gb', 'Free disk space is less than', 'GB', 1], ['swap_used_gb', 'Swap uses more than', 'GB', 1], ['swap_used_percent', 'Swap is fuller than', '%', 1], ['cooldown_min', 'Do not repeat an alert for', 'min', 1]];
 let native = null;                          // what the Mac app can change; null in a browser
 
 async function loadSettings() {
@@ -289,7 +289,7 @@ function drawSettings(d) {
   const check = (key, text) => `<label class="set"><span>${text}</span><input type="checkbox" data-native="${key}" ${native[key] ? 'checked' : ''}></label>`;
   $('settings').innerHTML = `<div class="pair">`
     + d.computers.map(c => `<section><b>Alerts for ${c.name === 'This Mac' ? 'the Mac' : 'the desktop'}</b>${c.problem ? `<div class="flag">${esc(c.problem)}</div>`
-      : LIMIT.map(([k, text, unit, by]) => num(`data-limit="${k}" data-by="${by}" data-pc="${esc(c.name)}"`, +(c.limits[k] / by).toFixed(2), unit, text, by > 1 ? 0.5 : 1)).join('')}</section>`).join('')
+      : LIMIT.filter(([k]) => c.limits[k] != null).map(([k, text, unit, by]) => num(`data-limit="${k}" data-by="${by}" data-pc="${esc(c.name)}"`, +(c.limits[k] / by).toFixed(2), unit, text, by > 1 ? 0.5 : 1)).join('')}</section>`).join('')
     + `<section><b>Jobs at the same time</b>${jobs ? ['mac', 'cpu', 'gpu'].map(q => jobs.limits[q] == null ? '' : num(`data-queue="${q}" max="16"`, jobs.limits[q], 'jobs', QUEUE[q])).join('') : ''}<button class="more flat" data-app-do="rules">Change the rules for commands</button></section>`
     + (native ? `<section><b>App</b>${check('cpu', 'Show the CPU number in the menu bar')}${check('login', 'Start Hogwatch at login')}<div class="set"><span>Size of the menu bar panel</span><button class="btn" data-app-do="resetsize">Standard size</button></div></section>` : '')
     + `</div><div id="saved" class="lab" role="status">A change is saved at once.</div>`;

@@ -12,6 +12,12 @@
   hogwatch jobs [--json]                the jobs of the last days, with the reasons
   hogwatch job ID [log|cancel|pause|resume|mac]
                        details, output, stop, or move a waiting job to the Mac
+
+Free the disk of the Mac:
+  hogwatch space [--new]                large folders that could go, and if a program uses them
+  hogwatch move PATH...                 copy to the other computer, compare every file, then remove it here
+      --now            also if it changed in the last 30 minutes
+  hogwatch moved                        what was moved, and how to get it back
 """
 import fcntl
 import hashlib
@@ -24,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
 IS_MAC = sys.platform == "darwin"
@@ -657,10 +664,39 @@ def hint(event):
             "reason": reason, "seconds": None if background else round(seconds)}
 
 
+def low(session):
+    """The note for this agent if disk or swap is low, else "". One session each 5 minutes, so that not
+    all of them clean at the same time; the same session again after an hour."""
+    note = STATE + "/low.txt"               # written by the hogwatch daemon
+    try:
+        if time.time() - os.path.getmtime(note) > 300:
+            return ""
+        with os.fdopen(os.open(STATE + "/low-told.json", os.O_RDWR | os.O_CREAT, 0o600), "r+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            now, told = time.time(), json.loads(f.read() or "{}")
+            if now - max(told.values(), default=0) < 300 or now - told.get(session, 0) < 3600:
+                return ""
+            told = {k: t for k, t in told.items() if now - t < 3600}
+            told[session] = now
+            f.seek(0)
+            f.truncate()
+            json.dump(told, f)
+        with open(note) as f:
+            return f.read()
+    except (OSError, ValueError):
+        return ""
+
+
 def hook():
     if not IS_MAC:
         return
-    h = hint(json.load(sys.stdin))
+    event = json.load(sys.stdin)
+    note = low(str(event.get("session_id")))
+    if note:
+        print(json.dumps({"systemMessage": note.split(" Do this before")[0] + " The agent was told to clean up what it made.",
+                          "hookSpecificOutput": {"hookEventName": event.get("hook_event_name") or "PostToolUse", "additionalContext": note}}))
+        return
+    h = hint(event)
     if not h:
         return
     with os.fdopen(os.open(HINTS, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
@@ -684,6 +720,178 @@ def hints():
             f.writelines(json.dumps(h) + "\n" for h in new)
         os.replace(HINTS + ".tmp", HINTS)
     return new[::-1]
+
+
+# ---- free the disk of the Mac ------------------------------------------------------------
+
+ARCHIVE = os.environ.get("HOGWATCH_ARCHIVE") or SITE.get("archive")    # folder on the desktop
+MOVED = STATE + "/moved.jsonl"
+# Runs on both computers: size and checksum of every file, and the target of every link.
+LIST = r"""
+import hashlib, json, os, sys
+top, out = sys.argv[1], {}
+def one(path):
+    if os.path.islink(path): return ["link", os.readlink(path)]
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(1 << 20): h.update(b)
+    return [os.path.getsize(path), h.hexdigest()]
+if os.path.isdir(top) and not os.path.islink(top):
+    for base, dirs, files in os.walk(top):
+        for n in files + [d for d in dirs if os.path.islink(base + "/" + d)]:
+            out[os.path.relpath(base + "/" + n, top)] = one(base + "/" + n)
+        if not dirs and not files: out[os.path.relpath(base, top) + "/"] = ["empty"]
+else: out["."] = one(top)
+print(json.dumps(out))
+"""
+
+
+def in_use():
+    """Paths that a program of yours has open, and the folders where programs work."""
+    r = subprocess.run(["/usr/sbin/lsof", "-nPw", "-u", str(os.getuid()), "-Ftn"], capture_output=True, text=True)
+    return {x[1:] for x in r.stdout.splitlines() if x.startswith("n/")}
+
+
+def inside(path, used):
+    return any(u == path or u.startswith(path + "/") for u in used)
+
+
+def newest(path):
+    """The time of the last change in a folder."""
+    last = os.lstat(path).st_mtime
+    for base, dirs, files in os.walk(path):
+        for n in files:
+            try:
+                last = max(last, os.lstat(base + "/" + n).st_mtime)
+            except OSError:
+                pass
+    return last
+
+
+def big(path, known):
+    """Size in GB. Sizes are kept for 12 hours, because millions of small files take minutes."""
+    t, gb = known.get(path, (0, 0))
+    if time.time() - t > 12 * 3600:
+        r = subprocess.run(["nice", "du", "-xsk", path], capture_output=True, text=True)
+        gb = int(r.stdout.split()[0]) / 1e6 if r.stdout else 0.0
+        known[path] = (time.time(), gb)
+        if gb > .5:
+            print(f"  {gb:.1f} GB  {path}", file=sys.stderr, flush=True)
+    return gb
+
+
+def changed(path):
+    for days, text in ((1 / 24, "last hour"), (1, "last day"), (7, "last week")):      # find stops at the first new file
+        r = subprocess.run(["nice", "find", path, "-type", "f", "-mmin", f"-{days * 1440:.0f}", "-print", "-quit"], capture_output=True, text=True)
+        if r.stdout:
+            return text
+    return "older"
+
+
+def space(new=False):
+    """Large folders where old files collect. It only reads."""
+    lib = HOME + "/Library/"
+    roots = [("temporary", "/private/tmp"), ("agent work folder", f"/private/tmp/claude-{os.getuid()}/s"),
+             ("agent work folder", HOME + "/.claude/jobs"), ("build files, can be made again", lib + "Developer/Xcode/DerivedData"),
+             ("simulator, with its app data", lib + "Developer/CoreSimulator/Devices"), ("cache", lib + "Caches"), ("download", HOME + "/Downloads")]
+    tops = [x for _, x in roots] + [f"/private/tmp/claude-{os.getuid()}"]
+    todo = [(kind, e.path) for kind, root in roots if os.path.isdir(root) for e in os.scandir(root) if e.path not in tops and not e.is_symlink()]
+    known = {} if new else read(STATE + "/space.json", {})
+    if not known:
+        print("Measuring. This can take some minutes…", file=sys.stderr)
+    with ThreadPoolExecutor(4) as pool:      # not more: the Mac is often busy when you need this
+        sizes = list(pool.map(lambda x: big(x[1], known), todo))
+        write(STATE + "/space.json", {p: known[p] for _, p in todo})
+        found = sorted(((gb, kind, path) for (kind, path), gb in zip(todo, sizes) if gb > .5), reverse=True)[:25]
+        ages = list(pool.map(lambda x: changed(x[2]), found))
+    used = in_use()
+    print(f"Free: {shutil.disk_usage(HOME).free / 1e9:.1f} GB\n\n{'SIZE':>8}  {'LAST CHANGE':<13}{'IN USE':<8}WHAT")
+    for (gb, kind, path), age in zip(found, ages):
+        print(f"{gb:>5.1f} GB  {age:<13}{'yes' if inside(path, used) else 'no':<8}{path}  ({kind})")
+    print("\nNothing was changed. A folder that is not in use can still be needed: ask before you remove it.")
+
+
+def refuse(path):
+    """Why this path must not be moved, or None."""
+    rel = os.path.relpath(path, HOME)
+    first = rel.split("/")[0]
+    if path.startswith("/private/tmp/"):
+        return None if path.count("/") > 2 else "it is not one folder"
+    if rel.startswith("..") or rel == ".":
+        return "it is not in your home folder or in /private/tmp"
+    if first == "Library" and not re.match(r"Library/(Caches|Developer/Xcode/(DerivedData|Archives))/.", rel):
+        return "programs keep their data there"
+    if first.startswith(".") and not rel.startswith(".claude/jobs/"):
+        return "programs keep their settings there"
+    if "/" not in rel and first in ("Applications", "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public"):
+        return "it is a standard folder of the Mac"
+    if os.path.isfile(path + "/.git"):
+        return "it is a part of another git project"
+    return None
+
+
+def move(path, now=False):
+    """Copy to the desktop, compare, then remove here. True if it was moved."""
+    if os.path.islink(path.rstrip("/")):
+        return say(f"{path}: not moved, it is a link")
+    path = os.path.realpath(path)
+    if not os.path.exists(path):
+        return say(f"{path}: there is no such file or folder")
+    why = refuse(path)
+    if not why and inside(path, in_use()):
+        why = "a program uses it"
+    if not why and not now and time.time() - newest(path) < 1800:
+        why = "it changed in the last 30 minutes. Add --now if you are sure that nothing uses it"
+    if why:
+        return say(f"{path}: not moved, because {why}")
+    size = int(subprocess.run(["du", "-sk", path], capture_output=True, text=True).stdout.split()[0]) * 1024
+    there = f"{ARCHIVE}/{time.strftime('%Y-%m-%d_%H%M%S')}{path}"
+    q = shlex.quote(os.path.dirname(there))
+    r = subprocess.run(SSH + [DESKTOP, f"umask 077; mkdir -p {q} && df -Pk {q} | tail -1"], capture_output=True, text=True)
+    if r.returncode:
+        return say(f"{path}: not moved. {r.stderr.strip()[-200:] or 'The other computer did not answer.'}")
+    if int(r.stdout.split()[-3]) * 1024 < size * 1.1 + 5 * 10**9:
+        return say(f"{path}: not moved, because the other computer has too little space")
+    say(f"{path}: copying {size / 1e9:.1f} GB")
+    end = "/" if os.path.isdir(path) else ""
+    r = subprocess.run(["rsync", "-aHs", "-e", shlex.join(SSH), path + end, f"{DESKTOP}:{there}{end}"], capture_output=True, text=True)
+    if r.returncode:
+        return say(f"{path}: not moved, the copy failed: {r.stderr.strip()[-200:]}")
+    far_list = subprocess.run(SSH + [DESKTOP, shlex.join(["python3", "-I", "-c", LIST, there])], capture_output=True, text=True)
+    here_list = subprocess.run([sys.executable, "-I", "-c", LIST, path], capture_output=True, text=True)
+    if far_list.returncode or here_list.returncode or json.loads(far_list.stdout) != json.loads(here_list.stdout):
+        return say(f"{path}: not removed, because the copy is not the same. The copy is at {DESKTOP}:{there}")
+    if inside(path, in_use()):
+        return say(f"{path}: not removed, because a program uses it now. The copy is at {DESKTOP}:{there}")
+    with os.fdopen(os.open(MOVED, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
+        f.write(json.dumps({"t": time.time(), "from": path, "to": there, "bytes": size, "files": len(json.loads(here_list.stdout))}) + "\n")
+    shutil.rmtree(path) if end else os.remove(path)
+    say(f"{path}: moved, {len(json.loads(here_list.stdout))} files are the same. Now at {DESKTOP}:{there}")
+    return True
+
+
+def move_all(argv):
+    paths = [a for a in argv if a != "--now"]
+    if not IS_MAC or not ARCHIVE or not paths:
+        sys.exit(__doc__ if ARCHIVE else 'First set "archive" in ~/.config/hogwatch/site.json: a folder on the other computer.')
+    with open(STATE + "/move.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)       # one move at a time
+        done = [move(p, "--now" in argv) for p in paths]
+    sys.exit(0 if all(done) else 1)
+
+
+def moved():
+    try:
+        with open(MOVED) as f:
+            rows = [json.loads(x) for x in f]
+    except OSError:
+        rows = []
+    for m in rows[-40:]:
+        end = "" if m["files"] == 1 else "/"
+        print(f"{time.strftime('%b %d %H:%M', time.localtime(m['t']))}  {m['bytes'] / 1e9:.1f} GB  {m['from']}\n"
+              f"    get it back: rsync -aHs {shlex.quote(DESKTOP + ':' + m['to'] + end)} {shlex.quote(m['from'] + end)}")
+    if not rows:
+        print("Nothing was moved yet.")
 
 
 def one_job(ident, what="show"):
@@ -746,6 +954,12 @@ def main():
         show_jobs("--json" in a)
     elif a[:1] == ["job"] and len(a) in (2, 3):
         one_job(*a[1:])
+    elif a in (["space"], ["space", "--new"]) and IS_MAC:
+        space("--new" in a)
+    elif a[:1] == ["move"]:
+        move_all(a[1:])
+    elif a == ["moved"]:
+        moved()
     # used by this program itself
     elif a[:1] == ["_prepare"] and len(a) == 2 and re.fullmatch(r"[\w. -]+", a[1]):
         os.makedirs(JOBS, mode=0o700, exist_ok=True)
