@@ -403,8 +403,10 @@ def fetch(job):
             say(f"the job did not make {path}")
             continue
         size = int(r.stdout.split()[0])
-        if size > MAX_RESULT or shutil.disk_usage(job["from"]).free < size + 3 * 10**9:
-            say(f"{path} has {size / 1e9:.1f} GB, so it is not copied to the Mac. It stays 3 days at {DESKTOP}:{there}")
+        free = shutil.disk_usage(job["from"]).free
+        if size > MAX_RESULT or free < size + 10**9:
+            why = f"it has {size / 1e9:.1f} GB" if size > MAX_RESULT else f"the Mac has only {free / 1e9:.1f} GB free"
+            say(f"{path} is not copied to the Mac, because {why}. It stays 3 days at {DESKTOP}:{there}")
             continue
         r = subprocess.run(["rsync", "-aR", "-e", shlex.join(SSH),
                             f"{DESKTOP}:{BIG}/hogwatch-jobs/{job['id']}/work/./{path}", job["from"] + "/"],
@@ -583,11 +585,11 @@ def panel():
     """All that the Jobs view of the panel shows."""
     jobs, ok, places = all_jobs()
     active = [j for j in jobs if j["state"] in ("waiting", "running", "paused", "unknown")]
-    over = [j for j in jobs if j not in active][:40]
+    over = [j for i, j in enumerate(j for j in jobs if j not in active) if i < 40 or time.time() - j["t"] < 7 * 86400][:500]
     for j in active + over:              # only what the view needs
         for k in ("from", "root", "sub", "setup", "mirror", "get", "vram", "hurry"):
             j.pop(k, None)
-    return {"jobs": active + over, "desktop": ok, "limits": places, "rules": rules_list(), "hints": hints()[:200]}
+    return {"jobs": active + over, "desktop": ok, "limits": places, "rules": rules_list(), "hints": hints()[:2000]}
 
 
 def rules_list():
@@ -617,6 +619,14 @@ SLOW = 20                                # seconds
 BUILDS = ("xcodebuild", "swift build", "swift test", "swift run", "swift package", "swiftc", "fastlane", "pod", "tuist")
 
 
+def top(path):
+    """The project folder of a path: the first parent with .git, else the path."""
+    root = path
+    while root != "/" and not os.path.exists(root + "/.git"):
+        root = os.path.dirname(root)
+    return path if root == "/" else root
+
+
 def hint(event):
     """What the hook says about a command that has ended, or None."""
     text = (event.get("tool_input") or {}).get("command") or ""
@@ -629,10 +639,10 @@ def hint(event):
     while m := re.match(r"\s*cd\s+(\"[^\"$]+\"|'[^']+'|[^\s;&|$]+)\s*(?:&&|;|\n)", text):    # agents often start with "cd project &&"
         here = os.path.normpath(os.path.join(here, os.path.expanduser(m.group(1).strip("\"'"))))
         text = text[m.end():]
-    root = here
-    while root != "/" and not os.path.exists(root + "/.git"):
-        root = os.path.dirname(root)
-    root = here if root == "/" else root
+    root = top(here)
+    named = root
+    if root.startswith((HOME + "/.claude", "/tmp", "/private/", "/var/")):    # a work folder of the agent
+        named = top(os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd") or here)
     queue, rule, reason, _ = decide(text, root, all_rules(root)[0])
     if queue == "here":
         return None
@@ -643,7 +653,7 @@ def hint(event):
     if queue == "mac" and not build:
         return None                      # it stays here in any case
     shown = build or next((n for n in names if (n + " ").startswith(rule + " ")), rule)
-    return {"t": time.time(), "name": hide(shown)[:60], "project": os.path.basename(root), "queue": queue,
+    return {"t": time.time(), "name": hide(shown)[:60], "project": os.path.basename(named), "queue": queue,
             "reason": reason, "seconds": None if background else round(seconds)}
 
 

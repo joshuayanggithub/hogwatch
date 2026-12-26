@@ -114,7 +114,7 @@ function go(tab, pc) {
   drawTabs();
   $('body').hidden = tab !== 'pc' || !now || !now.procs;
   $('foot').hidden = tab !== 'pc'; $('jobs').hidden = tab !== 'jobs'; $('settings').hidden = tab !== 'settings';
-  if (tab === 'jobs') { if (jobs) { jobsAt = ''; drawJobs(); } loadJobs(); }
+  if (tab === 'jobs') { if (jobs) drawJobs(); loadJobs(); }
   else if (tab === 'settings') loadSettings();
   else { if (other) fromKept(); else if (now && now.procs) drawCharts(); load(); loadHistory(); }
 }

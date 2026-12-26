@@ -161,14 +161,30 @@ def jobs():
     rules = {}
     for q, words, why in RULES:
         rules.setdefault((q, why), []).append(" ".join(words))
-    return {"jobs": job_list(), "desktop": True, "limits": limits, "rules": [[q, ", ".join(w), why] for (q, why), w in rules.items()],
-            "hints": [{"t": time.time() - 900 * i, "name": n, "project": p, "queue": q, "seconds": sec, "reason": why} for i, (n, p, q, sec, why) in
-                      enumerate([("npx vitest run", "web-shop", "cpu", 74, "web builds and tests run on the desktop"),
-                                 ("xcodebuild", "ios-app", "mac", 212, "Xcode and Apple tools run only on a Mac")], 1)],
+    return {"jobs": job_list() + OLD, "desktop": True, "limits": limits, "rules": [[q, ", ".join(w), why] for (q, why), w in rules.items()],
+            "hints": HINTS,
             "mac": {"cpu": wave(28, 74), "free": 8.4, "total": 24, "swap": 1.3, "gpu": None},
             "desk": {"cpu": wave(40, 82, 1, 40), "free": 38, "total": 64, "swap": 0, "gpu": {"use": 91, "mem": 16900, "total": 24576}}}
 
 
+# The day before: slow commands without the queue, and jobs that used it.
+def day_before():
+    rnd, hints, old = random.Random(4), [], []
+    kinds = [("swift test", "ios-app", 90), ("xcodebuild -scheme App build", "ios-app", 200), ("npm run build", "web-shop", 60), ("npx vitest run", "web-shop", 45),
+             ("python3 fit.py", "forecast", 240), ("pytest -q", "forecast", 70), ("ffmpeg -i talk.mov talk.mp4", "slides", 400)]
+    for i in range(64):
+        cmd, project, length = rnd.choice(kinds)
+        t, length = begin - 2400 - rnd.choice((rnd.uniform(0, 22000), rnd.uniform(50000, 80000))), length * rnd.uniform(.5, 1.8)
+        q, rule, why, other = router.decide(cmd, "/p", RULES)
+        if i % 3 == 0:
+            hints.append({"t": t + length, "name": cmd, "project": project, "queue": q, "seconds": round(length), "reason": why})
+        else:
+            old.append({"id": "122513-%04x" % i, "t": t, "by": rnd.choice(("Claude", "Codex")), "name": cmd, "project": project, "cmd": cmd, "queue": q, "rule": rule,
+                        "reason": why, "other": other, "state": "failed" if i == 7 else "done", "code": int(i == 7), "now": "", "started": t + 1, "ended": t + length, "seen": {}})
+    return hints, old
+
+
+HINTS, OLD = day_before()
 LOG = "> web-shop@2.1.0 build\n> vite build\n\nvite v7.1.0 building for production...\n✓ 412 modules transformed.\ndist/index.html        0.61 kB\ndist/assets/index.js   188.20 kB\n✓ built in 14.2s\n"
 
 

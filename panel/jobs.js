@@ -2,13 +2,13 @@
 const QUEUE = {mac: 'Mac', cpu: 'Desktop CPU', gpu: 'Desktop GPU', here: 'Here, at once'};
 const LIVE = ['waiting', 'running', 'paused', 'unknown'];
 const WORD = {running: 'Runs', waiting: 'Waits', paused: 'Paused', unknown: 'Unknown', done: 'Done', failed: 'Failed', cancelled: 'Cancelled'};
-let jobs = null, jobsAt = '', picked = null, logOf = null, logText = '', asking = 0;
+let jobs = null, picked = null, logOf = null, logText = '', asking = 0;
 
 const gb = v => (v >= 10 ? Math.round(v) : v.toFixed(1)) + ' GB';
 const capital = s => s ? s[0].toUpperCase() + s.slice(1) : '';
 const long = s => s < 60 ? Math.max(0, Math.round(s)) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
 const since = j => j.state === 'running' && j.started ? j.started : j.t;
-const clock = j => `<span data-since="${since(j)}">${long(Date.now() / 1000 - since(j))}</span>`;
+const clock = j => `<span data-since="${since(j)}"></span>`;      // tick() writes the time
 const jobState = j => LIVE.includes(j.state)
   ? `<span class="st ${j.state === 'running' ? 'run' : ''}">${WORD[j.state]}, ${clock(j)}</span>`
   : `<span class="st ${j.state === 'failed' ? 'flag' : ''}">${j.state === 'failed' ? `⚠ Failed, code ${j.code}` : WORD[j.state]}</span>`;
@@ -43,7 +43,7 @@ function queueBox(q) {
   const facts = off ? '<span class="flag">⚠ Offline</span>' : !m ? '' : q === 'gpu'
     ? (m.gpu ? `${gb((m.gpu.total - m.gpu.mem) / 1024)} of ${gb(m.gpu.total / 1024)} GPU memory free` : '')
     : `CPU ${Math.round(m.cpu)}%, ${gb(m.free)} memory free`;
-  const slots = run.map(j => `<div class="slot"><span class="name">${esc(j.name)}</span><span class="lab">${clock(j)}</span></div>`).join('')
+  const idle = !jobs.jobs.some(j => LIVE.includes(j.state)), slots = idle ? '' : run.map(j => `<div class="slot"><span class="name">${esc(j.name)}</span><span class="lab">${clock(j)}</span></div>`).join('')
     + '<div class="slot empty">Free place</div>'.repeat(Math.max(0, (all || 0) - run.length));
   return `<div class="q" id="q-${q}"><div class="kv"><b>${QUEUE[q]}</b><span class="lab">${run.length} of ${all ?? '?'}${wait ? `, ${wait} wait${wait > 1 ? '' : 's'}` : ''}</span></div><div class="slots">${slots}</div><div class="lab">${facts}</div></div>`;
 }
@@ -59,63 +59,194 @@ function jobDetails(j) {
   const btn = (what, text, red) => `<button class="btn ${red ? 'red' : ''}" data-jobdo="${what}" data-id="${j.id}">${text}</button>`;
   const live = LIVE.includes(j.state), seen = j.seen || {};
   return `<div class="det"><div class="kvs">${kv('Command', `<code>${esc(j.cmd)}</code>`)}${kv('Computer', QUEUE[j.queue])}${kv('Reason', esc(capital(j.reason)))}${kv('Rule', esc(j.rule))}${kv('Why not the other', esc(j.other))}`
-    + kv('Mac at that time', then(seen.mac)) + kv('Desktop at that time', then(seen.desktop)) + kv('Started by', `${esc(j.by)}, ${when(j.t)}`)
-    + (j.ended && j.started ? kv('Time', long(j.ended - j.started)) : '') + `</div><div class="acts2">${btn('log', logOf === j.id ? 'Hide output' : 'Show output')}`
+    + kv('Mac at that time', then(seen.mac)) + kv('Desktop at that time', then(seen.desktop)) + kv('Started by', esc(j.by)) + kv('Asked', `${dayOf(j.t)}, ${clockAt(j.t, true)}`)
+    + (j.started ? kv('Started', clockAt(j.started, true) + (j.started - j.t >= 2 ? `, after ${long(j.started - j.t)}` : '')) : '') + (j.ended ? kv('Ended', clockAt(j.ended, true)) : '') + (j.ended && j.started ? kv('Time', long(j.ended - j.started)) : '') + `</div><div class="acts2">${btn('log', logOf === j.id ? 'Hide output' : 'Show output')}`
     + (live ? (j.now === 'the desktop is offline' && j.queue === 'cpu' ? btn('mac', 'Run on the Mac') : '') + (j.state === 'running' ? btn('pause', 'Pause') : j.state === 'paused' ? btn('resume', 'Continue') : '') + btn('cancel', 'Cancel job', true) : '')
     + `</div>${logOf === j.id ? `<pre id="log" tabindex="0">${esc(logText || 'Loading…')}</pre>` : ''}</div>`;
 }
 
-function drawJobs() {
-  const at = JSON.stringify([jobs, picked, logOf]);
-  if (at === jobsAt && $('map')) return tick();       // nothing new: do not restart the lines
-  jobsAt = at;
-  const live = jobs.jobs.filter(j => LIVE.includes(j.state)), over = jobs.jobs.filter(j => !LIVE.includes(j.state));
-  const one = jobs.jobs.find(j => j.id === picked), typed = $('ask') ? $('ask').value : '', answer = $('answer') ? $('answer').innerHTML : '', focus = document.activeElement === $('ask');
-  const run = live.filter(j => j.state === 'running').length;
-  const none = `<div class="none"><b>No jobs now</b><p>A heavy command that starts with <code>hogwatch run --</code> goes to the computer that fits best. The job and the reason show here.</p><p><code>hogwatch run -- npm run build</code></p></div>`;
-  $('jobs').innerHTML = (jobs.desktop ? '' : '<div class="flag offline">⚠ The desktop is offline. Its jobs wait, or you can run them on the Mac.</div>')
-    + `<div class="kv"><b>Now</b><span class="lab">${live.length ? [[run, 'run'], [live.length - run, 'wait']].filter(x => x[0]).map(([n, w]) => `${n} ${w}${n === 1 ? 's' : ''}`).join(', ') : ''}</span></div>`
-    + `<div id="map"><div id="live">${live.map(j => jobRow(j) + (j.id === picked ? jobDetails(j) : '')).join('') || none}</div><div id="qs">${['mac', 'cpu', 'gpu'].map(queueBox).join('')}</div><svg id="lines" aria-hidden="true"></svg></div>`
-    + `<div class="pair"><section><div class="kv"><b>Where would a command go?</b></div><input id="ask" placeholder="Type a command, for example: pytest -q" aria-label="Where would a command go?" autocomplete="off" spellcheck="false"><div id="answer" role="status"></div>`
-    + `<div class="rules">${jobs.rules.map(([q, words, why]) => `<div class="rule"><span class="chip to">→ ${QUEUE[q]}</span><span><b>${esc(words)}</b><br><span class="lab">${esc(capital(why))}</span></span></div>`).join('')}</div><button class="more flat" data-app-do="rules">Change the rules</button></section>`
-    + `<section><div class="kv"><b>Finished</b><span class="lab">${over.length ? 'click for the reason and the output' : ''}</span></div>${over.slice(0, full.has('jobs') ? 40 : 8).map(j =>
-      `<button class="old" data-job="${j.id}" aria-expanded="${j.id === picked}"><span class="name">${esc(j.name)} <span class="lab">${esc(j.project)}</span></span><span class="chip">${QUEUE[j.queue]}</span>${jobState(j)}<span class="lab r">${j.ended && j.started ? long(j.ended - j.started) : when(j.t)}</span></button>` + (one === j ? jobDetails(j) : '')).join('') || '<div class="lab">None yet</div>'}`
-    + `${over.length > 8 && !full.has('jobs') ? `<button class="more flat" data-jobs-all="1">${over.length - 8} more</button>` : ''}${trial()}</section></div>`;
-  $('ask').value = typed; $('answer').innerHTML = answer; if (focus) $('ask').focus();
-  if ($('log')) $('log').scrollTop = $('log').scrollHeight;
-  drawLines();
+// ---- what ran, where, and was it balanced? Jobs of the queue, and slow commands that Claude ran without it.
+const DAY = 86400, KINDS = [[/^(xcodebuild|xcrun|fastlane|pod|tuist)\b/, 'Xcode'], [/^swift/, 'Swift'], [/^(npx |uv run )?playwright/, 'Browser'],
+  [/^(npm|npx|pnpm|yarn|bun|node|vite|tsc|next)\b/, 'Web'], [/^(ffmpeg|ffprobe|yt-dlp)\b/, 'Video'], [/^(python|uv|pytest|pip)/, 'Python'], [/^(cargo|make|cmake|go|ninja)\b/, 'Other builds']];
+const kindOf = cmd => (KINDS.find(([re]) => re.test(cmd)) || [0, 'Other'])[1];
+const range = () => state.range === 168 ? 168 : 24;
+let items = [], few = [], only = {}, shown = 10;      // few: the kinds with their own name in the diagram
+
+function collect() {
+  items = jobs.jobs.map(j => ({id: j.id, job: j, ok: true, live: LIVE.includes(j.state), kind: kindOf(j.cmd), name: j.name, project: j.project, by: j.by,
+    at: j.queue, start: j.started, end: j.ended, t: j.ended || j.started || j.t}))
+    .concat((jobs.hints || []).map((h, i) => ({id: `h${h.t}-${h.name}`, ok: false, kind: kindOf(h.name), name: h.name, project: h.project, by: 'Claude', at: 'mac', want: h.queue, why: h.reason,
+      start: h.t - (h.seconds || 0), end: h.seconds == null ? null : h.t, t: h.t})))
+    .sort((a, b) => b.t - a.t);
+}
+const place = x => (x.ok ? '' : 'no-') + (x.ok ? x.at : x.want);
+const inRange = () => { const from = Date.now() / 1000 - range() * 3600; return items.filter(x => x.start && x.t >= from); };
+const busyTime = list => long(sum(list, x => x.start && (x.end || x.live) ? (x.end || Date.now() / 1000) - x.start : 0));
+const clockAt = (t, sec) => new Date(t * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit', ...(sec ? {second: '2-digit'} : {})});
+const HM = new Intl.DateTimeFormat([], {hour: 'numeric', minute: '2-digit'});
+const span = x => !x.start ? clockAt(x.t) : x.end ? HM.formatRange(x.start * 1000, x.end * 1000) : 'from ' + clockAt(x.start);
+const dayOf = t => {
+  const d = new Date(t * 1000), days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 864e5);
+  return days === 0 ? 'Today' : days === 1 ? 'Yesterday' : d.toLocaleDateString([], {weekday: 'long', month: 'short', day: 'numeric'});
+};
+
+// The headline: how many slow commands went through the queue.
+function headline() {
+  const list = inRange(), yes = list.filter(x => x.ok).length, no = list.length - yes, s = list.length === 1 ? '' : 's';
+  const text = !list.length ? 'No slow commands' : !no ? `All ${yes} slow command${s} balanced` : `${no} of ${list.length} slow command${s} not balanced`;
+  return [text, `${no ? 'They ran on the Mac at once. Hogwatch only watches Claude for now: it moves a command only if it starts with <code>hogwatch run --</code>.'
+    : 'Each one went to the computer that fits best, and waited if all places were in use.'}`];
 }
 
-// The trial of the Claude Code hook: slow commands that did not use the queue.
-function trial() {
-  const list = jobs.hints || [], day = list.filter(h => Date.now() / 1000 - h.t < 86400), time = sum(day, h => h.seconds || 0);
+// The diagram: from the kind of command to the place where it ran. The width of a band is the number of commands.
+function flow(width) {
+  const list = inRange();
   if (!list.length) return '';
-  const show = list.slice(0, full.has('hints') ? 60 : 6);
-  return `<section><div class="kv"><b>Claude ran these without the queue</b><span class="lab">24 h: ${day.length}, ${long(time)}</span></div><div class="lab">Slow commands, and where the router would send them. This is a trial: nothing was changed.</div>`
-    + show.map(h => `<div class="old" title="${esc(capital(h.reason))}"><span class="name">${esc(h.name)} <span class="lab">${esc(h.project)}</span></span><span class="chip to">→ ${h.queue === 'mac' ? 'Mac queue' : QUEUE[h.queue]}</span><span class="lab">${when(h.t)}</span><span class="lab r">${h.seconds == null ? '' : long(h.seconds)}</span></div>`).join('')
-    + (list.length > show.length ? `<button class="more flat" data-hints-all="1">${list.length - show.length} more</button>` : '') + '</section>';
+  const count = {};
+  list.forEach(x => { count[x.kind] = (count[x.kind] || 0) + 1; });
+  const names = Object.keys(count).sort((a, b) => count[b] - count[a]);
+  few = names.length > 6 ? names.slice(0, 5) : names;
+  const left = few.map(k => ({key: k, list: list.filter(x => x.kind === k)})), rest = list.filter(x => !few.includes(x.kind));
+  if (rest.length) left.push({key: 'Rest', list: rest});
+  const right = [['cpu', 'ran on Desktop CPU', ''], ['gpu', 'ran on Desktop GPU', ''], ['mac', 'took turns on the Mac', ''],
+    ['no-cpu', 'ran on the Mac', 'better: Desktop CPU'], ['no-gpu', 'ran on the Mac', 'better: Desktop GPU'], ['no-mac', 'ran on the Mac', 'better: one at a time']]
+    .map(([key, text, tip]) => ({key, text, tip, ok: !key.startsWith('no'), list: list.filter(x => place(x) === key)})).filter(r => r.list.length || r.key === 'cpu' || r.key === 'mac');
+  const scale = Math.min(12, 150 / list.length), wideL = width < 480 ? 74 : 120, wideR = width < 480 ? 156 : 190, x1 = wideL + 6, x2 = width - wideR - 6;
+  const lay = (nodes, min, y) => { nodes.forEach((n, i) => {
+    if (n.ok !== undefined && (!i || nodes[i - 1].ok !== n.ok)) { y += i ? 8 : 0; n.head = y; y += 19; }
+    n.h = n.list.length ? Math.max(2, n.list.length * scale) : 0; n.slot = Math.max(min, n.h); n.y = y + (n.slot - n.h) / 2; n.top = y; n.at = n.y; y += n.slot + 7;
+  }); return y; };
+  const high = lay(right, 33, 0), used = lay(left, 21, 0), height = Math.max(high, used), move = Math.max(0, (height - used) / 2);
+  left.forEach(n => { n.y += move; n.at += move; n.top += move; });
+  let bands = '', nodes = '', labels = '';
+  for (const l of left) for (const r of right) {
+    const both = l.list.filter(x => r.list.includes(x));
+    if (!both.length) continue;
+    const h = Math.max(1.5, both.length * scale), a = l.at, b = r.at, c = (x1 + x2) / 2;
+    l.at += both.length * scale; r.at += both.length * scale;
+    bands += `<path class="${r.ok ? 'yes' : 'no'}" data-only='${esc(JSON.stringify({kind: l.key, to: r.key}))}' data-tip="${esc(`${both.length} ${l.key}: ${r.text}, ${busyTime(both)}`)}" d="M${x1 + 5},${a}C${c},${a} ${c},${b} ${x2 - 5},${b}v${h}C${c},${b + h} ${c},${a + h} ${x1 + 5},${a + h}z"/>`;
+  }
+  const label = (n, x, w, html, o) => `<button class="node ${o.kind ? 'l' : ''} ${n.list.length ? '' : 'zero'}" style="left:${x}px;width:${w}px;top:${n.top}px;height:${n.slot}px" data-only='${esc(JSON.stringify(o))}' ${n.list.length ? '' : 'disabled'}>${html}</button>`;
+  left.forEach(n => { nodes += `<rect class="from" x="${x1}" y="${n.y}" width="4" height="${n.h}" rx="1"/>`; labels += label(n, 0, wideL, `<span><b>${n.list.length}</b> ${n.key}</span>`, {kind: n.key}); });
+  right.forEach(n => {
+    if (n.head !== undefined) labels += `<div class="group" style="left:${x2 - 4}px;top:${n.head}px"><i class="sw ${n.ok ? 'yes' : 'no'}"></i>${n.ok ? 'Balanced' : 'Not balanced'}</div>`;
+    nodes += `<rect class="${n.ok ? 'yes' : 'no'}" x="${x2 - 4}" y="${n.list.length ? n.y : n.top + n.slot / 2 - 1}" width="4" height="${n.h || 2}" rx="1"/>`;
+    labels += label(n, x2 + 6, wideR, `<span><b>${n.list.length}</b> ${n.text}</span><span class="lab">${[n.tip, n.list.length ? busyTime(n.list) : ''].filter(Boolean).join(', ')}</span>`, {to: n.key});
+  });
+  return `<div class="flow" style="height:${height}px"><svg width="${width}" height="${height}" role="img" aria-label="${esc(right.map(r => `${r.list.length} ${r.text} ${r.tip}`).join('; '))}">${bands}${nodes}</svg>${labels}</div>`;
+}
+
+// The same commands on a clock: bars above each other ran at the same time.
+function timeline(width) {
+  const list = inRange(), end = Math.ceil(Date.now() / 60000) * 60, from = end - range() * 3600, x = t => Math.max(0, (t - from) / (end - from) * width);
+  if (!list.length) return '';
+  const lane = (name, mine) => {
+    const rows = [], step = width < 480 ? 9 : 13, bars = mine.slice().sort((a, b) => a.start - b.start).map(i => {
+      const stop = i.end || (i.live ? end : i.start + 1);
+      let r = rows.findIndex(t => t <= i.start); if (r < 0) r = rows.length; rows[r] = stop;
+      return `<rect class="${i.ok ? 'yes' : 'no'} ${i.id === picked ? 'sel' : ''}" data-pick="${esc(i.id)}" data-tip="${esc(`${i.name}, ${span(i)}`)}" x="${x(i.start).toFixed(1)}" y="${r * step}" width="${Math.max(2.5, x(stop) - x(i.start)).toFixed(1)}" height="${step - 1}" rx="1.5"/>`;
+    });
+    const most = rows.length, high = Math.max(1, most) * step;
+    return `<div class="kv lane"><span>${name}</span><span class="lab">${!most ? 'nothing' : most === 1 ? 'one at a time' : `up to ${most} at the same time`}</span></div><svg width="${width}" height="${high}">${ticks.map(t => `<line x1="${x(t)}" x2="${x(t)}" y1="0" y2="${high}"/>`).join('')}${bars.join('')}</svg>`;
+  };
+  const ticks = [], d = new Date(from * 1000); d.setHours(0, 0, 0, 0);
+  for (; d / 1000 < end; range() === 24 ? d.setHours(d.getHours() + 6) : d.setDate(d.getDate() + 1)) if (d / 1000 > from) ticks.push(d / 1000);
+  const text = t => range() === 24 ? new Date(t * 1000).toLocaleTimeString([], {hour: 'numeric'}) : new Date(t * 1000).toLocaleDateString([], {weekday: 'short'});
+  return lane('Mac', list.filter(i => i.at === 'mac')) + lane('Desktop', list.filter(i => i.at !== 'mac'))
+    + `<div class="hours">${ticks.filter(t => x(t) < width - 34).map(t => `<span style="left:${x(t)}px">${text(t)}</span>`).join('')}</div>`;
+}
+
+function hintDetails(x) {
+  const kv = (k, v) => v ? `<span class="lab">${k}</span><span>${v}</span>` : '';
+  return `<div class="det"><div class="kvs">${kv('Command', `<code>${esc(x.name)}</code>`)}${kv('Started by', x.by)}${kv('Ran on', 'Mac, at once, without the queue')}${kv('Started', `${dayOf(x.start)}, ${clockAt(x.start, true)}`)}${x.end ? kv('Ended', clockAt(x.end, true)) + kv('Time', long(x.end - x.start)) : kv('Time', 'Not known: it ran in the background')}`
+    + kv('Better', x.want === 'mac' ? 'Mac queue: one build at a time' : QUEUE[x.want]) + kv('Reason', esc(capital(x.why))) + '</div></div>';
+}
+
+// All that ended, with its times.
+function past() {
+  const over = items.filter(x => !x.live), list = over.filter(x => (only.ok === undefined || x.ok === only.ok) && (!only.to || place(x) === only.to)
+    && (!only.kind || x.kind === only.kind || (only.kind === 'Rest' && !few.includes(x.kind))));
+  const at = list.findIndex(x => x.id === picked), n = Math.max(shown, at + 1);
+  let day = '';
+  const row = x => {
+    const j = x.job, head = dayOf(x.t) === day ? '' : `<div class="day">${day = dayOf(x.t)}</div>`;
+    return head + `<button class="old" data-job="${esc(x.id)}" aria-expanded="${x.id === picked}"><span class="when">${span(x)}</span><span class="name">${esc(x.name)} <span class="lab">${esc(x.project)}</span></span>`
+      + `<span class="where"><i class="sw ${x.ok ? 'yes' : 'no'}"></i>${x.ok ? QUEUE[x.at] : 'Mac, not balanced'}${j && j.state !== 'done' ? `, <span class="${j.state === 'failed' ? 'flag' : ''}">${j.state === 'failed' ? '⚠ failed' : WORD[j.state].toLowerCase()}</span>` : ''}</span><span class="r">${x.start && x.end ? long(x.end - x.start) : ''}</span></button>`
+      + (x.id === picked ? j ? jobDetails(j) : hintDetails(x) : '');
+  };
+  const picks = only.to || only.kind ? `<button class="chip clear" data-clear="1" aria-label="Show all">${esc([only.kind, only.to && (only.to.startsWith('no-') ? 'not balanced, better: ' + (only.to === 'no-mac' ? 'Mac queue' : QUEUE[only.to.slice(3)]) : QUEUE[only.to])].filter(Boolean).join(', '))} ✕</button>` : '';
+  return picks + (list.slice(0, n).map(row).join('') || '<div class="lab">None yet</div>') + (list.length > n ? `<button class="more flat" data-more="1">Show more (${list.length - n})</button>` : '');
+}
+
+const put = (id, html) => { const e = $(id); if (e.was !== html) { e.innerHTML = e.was = html; return true; } };
+
+function drawJobs() {
+  if (!$('map')) {
+    $('jobs').innerHTML = `<div id="off"></div><section class="first"><div class="kv top"><b class="big" id="headline"></b><div class="seg" id="range" role="group" aria-label="Time"></div></div><div class="lab" id="why"></div></section>`
+      + `<div class="pair charts"><section><div id="flow"></div></section><section><b>When it ran</b><div id="time"></div><div class="lab note">Counted: jobs of the queue, and Claude commands of 20 s or more on this Mac. Codex and your own terminal commands count only if they use the queue.</div></section></div>`
+      + `<section><div class="kv"><b>In the queue now</b><span class="lab" id="many"></span></div><div id="map"><div id="live"></div><div id="qs"></div><svg id="lines" aria-hidden="true"></svg></div></section>`
+      + `<div class="pair last"><section><div class="kv"><b>Finished</b></div><div class="seg" id="which" role="group" aria-label="Show"></div><div id="past"></div></section>`
+      + `<section><div class="kv"><b>Where would a command go?</b></div><input id="ask" placeholder="Type a command, for example: pytest -q" aria-label="Where would a command go?" autocomplete="off" spellcheck="false"><div id="answer" role="status"></div><div class="rules" id="rules"></div><button class="more flat" data-app-do="rules">Change the rules</button></section></div><div id="hint" class="tip" hidden></div>`;
+  }
+  collect();
+  const live = jobs.jobs.filter(j => LIVE.includes(j.state)), run = live.filter(j => j.state === 'running').length;
+  put('off', jobs.desktop ? '' : '<div class="flag offline">⚠ The desktop is offline. Its jobs wait, or you can run them on the Mac.</div>');
+  const [title, why] = headline();
+  put('headline', title); put('why', why);
+  seg($('range'), [[24, '24 h'], [168, '7 days']], range(), v => { state.range = +v; save(); drawJobs(); });
+  put('many', live.length ? [[run, 'run'], [live.length - run, 'wait']].filter(x => x[0]).map(([n, w]) => `${n} ${w}${n === 1 ? 's' : ''}`).join(', ') : 'empty');
+  $('map').classList.toggle('idle', !live.length);
+  put('live', live.map(j => jobRow(j) + (j.id === picked ? jobDetails(j) : '')).join(''));
+  put('qs', ['mac', 'cpu', 'gpu'].map(queueBox).join(''));
+  seg($('which'), [['all', 'All'], ['yes', 'Balanced'], ['no', 'Not balanced']], only.ok === undefined ? 'all' : only.ok ? 'yes' : 'no', v => { only = v === 'all' ? {} : {ok: v === 'yes'}; shown = 10; drawJobs(); });
+  put('past', past());
+  put('rules', jobs.rules.map(([q, words, why]) => `<div class="rule"><span class="chip to">→ ${QUEUE[q]}</span><span><b>${esc(words)}</b><br><span class="lab">${esc(capital(why))}</span></span></div>`).join(''));
+  if ($('log')) $('log').scrollTop = $('log').scrollHeight;
+  tick();
+  drawLines();
 }
 
 function tick() { document.querySelectorAll('#jobs [data-since]').forEach(e => { e.textContent = long(Date.now() / 1000 - e.dataset.since); }); }
 
-// One line from each job to its queue. The line of a running job moves.
+// All that depends on the width. One line goes from each job to its queue; the line of a running job moves.
 function drawLines() {
   const map = $('map'), svg = $('lines');
-  if (!map || !jobs || getComputedStyle(svg).display === 'none') return;
+  if (!map || !jobs || !map.clientWidth) return;
+  put('flow', flow($('flow').clientWidth)); put('time', timeline($('time').clientWidth));
+  if (getComputedStyle(svg).display === 'none') return;
   const m = map.getBoundingClientRect(), live = jobs.jobs.filter(j => LIVE.includes(j.state));
-  svg.innerHTML = live.map(j => {
+  put('lines', live.map(j => {
     const a = $('j-' + j.id).getBoundingClientRect(), b = $('q-' + j.queue).getBoundingClientRect();
     const same = live.filter(x => x.queue === j.queue), k = same.indexOf(j) + 1;
     const x1 = a.right - m.left, y1 = a.top + a.height / 2 - m.top, x2 = b.left - m.left, y2 = b.top - m.top + b.height * k / (same.length + 1), c = (x1 + x2) / 2;
     return `<path class="${j.state} ${j.id === picked ? 'sel' : ''}" d="M${x1},${y1}C${c},${y1} ${c},${y2} ${x2},${y2}"/>`;
-  }).join('');
+  }).join(''));
 }
 
+// The name and time under the pointer in the diagrams.
+$('jobs').addEventListener('pointermove', e => {
+  const tip = $('hint'), text = e.target.dataset?.tip;
+  if (!tip) return;
+  tip.hidden = !text;
+  if (!text) return;
+  tip.textContent = text;
+  tip.style.left = Math.max(tip.offsetWidth / 2 + 4, Math.min(innerWidth - tip.offsetWidth / 2 - 4, e.clientX)) + 'px';
+  tip.style.top = e.clientY - 26 + 'px';
+});
+$('jobs').addEventListener('pointerleave', () => { if ($('hint')) $('hint').hidden = true; });
+
 $('jobs').addEventListener('click', async e => {
+  const c = e.target.closest('[data-only],[data-pick],[data-more],[data-clear]');
+  if (c) {
+    if (c.dataset.more) shown += 40;
+    else if (c.dataset.pick) { picked = c.dataset.pick; logOf = null; only = {}; }
+    else { only = c.dataset.only ? JSON.parse(c.dataset.only) : {}; shown = 10; }
+    drawJobs();
+    if (!c.dataset.more && !c.dataset.clear) (c.dataset.pick && document.querySelector(`#jobs [data-job="${CSS.escape(picked)}"]`) || $('which')).scrollIntoView({block: 'center', behavior: 'smooth'});
+    return;
+  }
   const b = e.target.closest('button');
   if (!b) return;
-  if (b.dataset.hintsAll) { full.add('hints'); jobsAt = ''; return drawJobs(); }
-  if (b.dataset.jobsAll) { jobsAt = ''; full.add('jobs'); return drawJobs(); }
   if (b.dataset.job) { picked = picked === b.dataset.job ? null : b.dataset.job; logOf = null; return drawJobs(); }
   if (b.dataset.jobdo === 'log') { if (logOf === b.dataset.id) logOf = null; else { logText = ''; loadLog(b.dataset.id); } return drawJobs(); }
   if (!b.dataset.jobdo) return;

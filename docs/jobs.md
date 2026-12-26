@@ -33,9 +33,13 @@ You can change the numbers in Settings. A project can have its own rules in a fi
 
 ![The full window with the Jobs view](media/window-jobs.png)
 
-- **Left:** the jobs that run or wait. **Right:** the queues, with free places, CPU and memory. A line shows where each job went.
-- **Click a job** for the reason, the rule, the state of both computers at that time, and the output. You can pause, continue or cancel it.
-- **Where would a command go?** Type a command to see the answer. Nothing is started.
+- **The diagram:** slow commands of the last 24 hours or 7 days, from their kind to the place where they ran. Blue went through the queue. Orange ran on the Mac at once, and the text says what is better: the desktop, or one at a time on the Mac.
+- **When it ran:** the same commands on a clock, one lane for each computer. Bars above each other ran at the same time. Click a bar to see its times.
+- **In the queue now:** the jobs that run or wait, and the queues with free places, CPU and memory. In the wide window a line goes from each job to its queue.
+- **Finished:** each command with its start, end and length. Click it for the reason, the rule, the state of both computers at that time, and the output.
+- **Where would a command go?** Type a command. Nothing is started.
+
+Commands without the queue come from the Claude Code hook below. Commands under 20 s, Codex, and your own terminal commands count only if they use the queue.
 
 ## Claude Code: a trial that only shows messages
 
@@ -43,7 +47,7 @@ A coding agent does not know about the queue. The hook `claude/hogwatch.sh` look
 
 > Hogwatch trial: npm run build took 64 s on the Mac. With the job router it would go to Desktop CPU, because web builds and tests run on the desktop. Nothing was changed.
 
-- The hook stops nothing and changes nothing, and it tells the agent nothing. The Jobs view lists what it found in the last 7 days.
+- The hook stops nothing and changes nothing, and it tells the agent nothing. The Jobs view shows what it found in the last 7 days in orange.
 - Fast commands cost about 0.02 s. Web builds and Xcode builds in the background count too, without a time.
 - To use it, add this to `~/.claude/settings.json`, and the same under `PostToolUseFailure`. `./deploy.sh` copies the script.
 
