@@ -106,8 +106,8 @@ def now(pc):
     gpu = None if mac else {"use": wave(78, 99), "mem": 16900, "total": 24576}
     n = 10 if mac else 16
     return {"computers": [{"name": "This Mac", "state": "ok"}, {"name": "linux-box", "state": "high"}],
-            "t": t - t % 60, "cpu": cpu, "swap": 1300 if mac else 0, "gpu": gpu, "machine": machine, "icons": [],
-            "limits": {"proc": alerts[pc]["proc_mem_mb"], "app": alerts[pc]["app_mem_mb"], "ignore": ["WindowServer"]},
+            "t": t - t % 60, "cpu": cpu, "swap": 7400 if mac else 0, "squeezed": [["Xcode", 4100], ["Google Chrome", 3200], ["Terminal", 1900]] if mac else [], "gpu": gpu, "machine": machine, "icons": [],
+            "limits": {"swap": alerts[pc].get("swap_used_gb", 0) * 1024, "proc": alerts[pc]["proc_mem_mb"], "app": alerts[pc]["app_mem_mb"], "ignore": ["WindowServer"]},
             "procs": procs, "alerts": [{"t": t - 2400, "title": "CPU: fit.py at 98%", "more": "for 5 min"},
                                        {"t": t - 9000, "title": "Memory: python grew by 3.1 GB", "more": "in 30 min"}],
             "details": {"at": str(t // 60), "cores": [round(wave(5, 100, 1, i * 9)) for i in range(n)], "uptime": 640000,
@@ -125,7 +125,7 @@ def history(pc, span):
     rnd = random.Random(k + long)
     line = lambda a, b, s: [max(0, wave(a, b, 1, s + k, i * 1.7) + rnd.uniform(-.05, .05) * (b - a)) for i in range(91)]
     return {"from": t[0], "to": end, "t": t, "cpu": line(15, 85, 0), "mem": line(52, 66, 9), "gpu": line(20, 100, 3),
-            "read": line(0, 9e7, 4), "write": line(0, 5e7, 6), "up": line(0, 9e5, 1), "down": line(0, 8e6, 8), "temp": line(48, 74, 2)}
+            "read": line(0, 9e7, 4), "write": line(0, 5e7, 6), "up": line(0, 9e5, 1), "down": line(0, 8e6, 8), "temp": line(48, 74, 2), "swap": line(3, 9, 5) if k == 0 else [0] * 91}
 
 
 # start (s after the page was loaded), length, command, project, who, name, GPU

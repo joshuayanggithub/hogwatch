@@ -131,19 +131,34 @@ function drawTop() {
     + diskRing(m.storage.places);
   const row = (name, v, color) => `<div><span>${color ? `<i class="sw" style="background:var(${color})"></i>` : ''}${name}</span><b>${v}</b></div>`;
   $('mem').innerHTML = m.parts.map(([n, mb], i) => row(n, size(mb), colors[i])).join('')
-    + row('Free', size(Math.max(0, m.total - used)), '--track') + row('Swap', size(now.swap))
+    + row('Free', size(Math.max(0, m.total - used)), '--track')
     + (m.pressure ? row('Pressure', m.pressure) : '')
     + (now.gpu ? row('GPU memory', size(now.gpu.mem)) : '') + row('Disk free', disk(sum(m.storage.places, p => p.free)));
+  $('swap').innerHTML = swapPart(m, used);
   $('places').innerHTML = placeList(m.storage);
   $('places').hidden = m.storage.places.length < 2;
   $('cpu').textContent = Math.round(now.cpu) + '%';
   $('memp').textContent = Math.round(used / m.total * 100) + '%';
+  $('swapv').textContent = size(now.swap);
   $('alerts').innerHTML = '<div class="lab">Last alerts</div>' + (now.alerts.length ? now.alerts.map(a =>
     `<div class="kv" title="${esc(a.more)}"><span class="name"><span class="flag">⚠</span> ${esc(a.title)}</span><span class="lab">${when(a.t)}</span></div>`).join('')
     : '<div>None</div>');
   const age = Date.now() / 1000 - now.t;
   $('foot').textContent = age > 240 ? `Old data: ${when(now.t)}. The computer is off or not connected.`
     : `CPU: live. Memory of each process: ${Math.round(age)} s ago. Right-click the flame for the text menu.`;
+}
+
+// Memory and swap on one scale: what fits in the RAM, and what had to go to the disk.
+function swapPart(m, used) {
+  const swap = now.swap, limit = now.limits.swap, high = limit && swap >= limit, mac = state.pc === 'This Mac';
+  const ram = Math.round(m.total / 1024) + ' GB', all = Math.max(m.total + swap, m.total * 1.25), w = v => `style="width:${v / all * 100}%"`;
+  if (swap < 100) return `<div class="kv"><b>Swap</b><b>Not used</b></div><div class="lab">All memory fits in the ${ram} of RAM. That is good.</div>`;
+  const who = (now.squeezed || []).map(([k, mb]) => `${esc(k)} ${size(mb)}`).join(', '), main = m.storage.places[0];
+  return `<div class="kv"><b>Swap</b><b class="${high ? 'flag' : ''}">${high ? '⚠ ' : ''}${size(swap)}</b></div>`
+    + `<div class="bar split" role="img" aria-label="RAM ${size(used)} of ${ram} used, swap ${size(swap)}"><i ${w(used)}></i><i class="free" ${w(Math.max(0, m.total - used))}></i><i class="over" ${w(swap)}></i></div>`
+    + `<div class="ends lab"><span ${w(m.total)}>RAM, ${ram}</span><span>on the disk, slow</span></div>`
+    + `<div class="lab say">Swap is memory that does not fit in the RAM, so the ${mac ? 'Mac' : 'computer'} puts it on the disk.${mac && main ? ` It grows until the disk is full: ${disk(main.free)} left.` : ''}${limit ? ` Your limit: ${size(limit)}.` : ''}</div>`
+    + (who ? `<div class="lab say">Most is from: ${who} (compressed or in swap).</div>` : '');
 }
 
 function when(t) {
@@ -387,6 +402,7 @@ function chart(id, keys, text, top) {
 function drawCharts() {
   chart('g-cpu', ['cpu'], percent, 100);
   chart('g-mem', ['mem'], percent, 100);
+  chart('g-swap', ['swap'], v => size(v * 1024));
   $('axis').innerHTML = `<span>${START[state.span]}</span><span>now</span>`;
   drawCardCharts();
 }

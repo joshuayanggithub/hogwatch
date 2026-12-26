@@ -1269,6 +1269,15 @@ def storage_alerts(last):
 CPU_MEMORY = {}
 
 
+def squeezed(procs):
+    """[[origin, MB]]: who has the most memory that is compressed or in swap."""
+    out = {}
+    for p in procs.values():
+        k = p.get("org") or p["app"]
+        out[k] = out.get(k, 0) + p["cmprs"]
+    return [[k, round(v)] for k, v in sorted(out.items(), key=lambda x: -x[1])[:4] if v > 100]
+
+
 def save_now(procs, swap, starts):
     """Save the biggest apps and the busiest processes for the menu."""
     me = pwd.getpwuid(os.getuid()).pw_name
@@ -1323,7 +1332,9 @@ def save_now(procs, swap, starts):
                      "cpu": cpu_total(CPU_MEMORY), "machine": machine(), "gpu": gpu,
                      "icons": icons, "all": [item(p) for p in procs.values()],
                      "limits": {"proc": cfg["proc_mem_mb"], "app": cfg["app_mem_mb"],
+                                "swap": cfg["swap_used_gb"] * 1024 if IS_MAC else 0,
                                 "ignore": cfg["ignore"]},
+                     "squeezed": squeezed(procs),
                      "apps": apps, "busy": [dict(item(p), args="", cwd="") for p in sorted(
                          procs.values(), key=lambda p: -p["cpu"])[:6] if p["cpu"] >= 1]})
 
@@ -1620,7 +1631,7 @@ class Data:
         lim = d["limits"]
         out.update(t=d["t"], cpu=live.get("cpu", d["cpu"]), swap=d["swap"]["used"], gpu=d["gpu"],
                    machine=live.get("machine", d["machine"]), limits=lim, procs=procs,
-                   icons=sorted(self.icon_map(name)), alerts=self.alerts(host),
+                   icons=sorted(self.icon_map(name)), alerts=self.alerts(host), squeezed=d.get("squeezed", []),
                    details=self.keep(("details", name), 45, lambda: self.details(name)))
         return out
 
@@ -1695,7 +1706,7 @@ class Data:
                                "30d": ("480m", 2592000, 28800)}[span]
         since = datetime.fromtimestamp(time.time() - seconds, timezone.utc)
         items = self.stats(self.system(name), kind, f" && created>'{since:%Y-%m-%d %H:%M:%S}'")
-        out = {k: [] for k in ("t", "cpu", "mem", "gpu", "read", "write", "up", "down", "temp")}
+        out = {k: [] for k in ("t", "cpu", "mem", "gpu", "read", "write", "up", "down", "temp", "swap")}
         for x in items:
             at = datetime.fromisoformat(x["created"].replace("Z", "+00:00")).timestamp()
             if out["t"] and at - out["t"][-1] > step * 3:  # computer was off: a gap, not a line
@@ -1707,7 +1718,7 @@ class Data:
             for k, v in (("t", at), ("cpu", st["cpu"]), ("mem", st["mp"]),
                          ("gpu", gpu[0].get("u", 0) if gpu else None), ("read", io[0]),
                          ("write", io[1]), ("up", net[0]), ("down", net[1]),
-                         ("temp", heat[0][1] if heat else None)):
+                         ("temp", heat[0][1] if heat else None), ("swap", st.get("su", 0))):
                 out[k].append(v)
         return {"from": time.time() - seconds, "to": time.time(), **out}
 

@@ -37,7 +37,7 @@ def work(which):
     with sp() as p:
         b=p.chromium.launch(executable_path='/usr/bin/google-chrome',headless=True)
         if which=='mac':
-            g=page(b,False); g.screenshot(path=O+'mac-light.png',full_page=True)
+            g=page(b,False); g.screenshot(path=O+'mac-light.png',full_page=True); x=g.locator('#swap').inner_text(); ok('swap: size, reason and graph',bool(re.search(r'Swap\s+(⚠ )?[\d.]+ (MB|GB)|Not used',x)) and g.locator('#g-swap canvas').count()==1,x.replace('\n',' | '))
             g.click('.open >> nth=0'); g.hover('#g-cpu .u-over'); g.wait_for_timeout(300); ok('graph shows value',g.locator('#g-cpu .tip').inner_text()!='',g.locator('#g-cpu .tip').inner_text())
             r=g.locator('#list .sub').nth(1); r.hover(); g.wait_for_timeout(300); g.screenshot(path=O+'mac-open.png',full_page=True)
             for s in ('12 h','30 days','1 h'): g.click(f'#spans button:has-text("{s}")'); g.wait_for_timeout(1200)

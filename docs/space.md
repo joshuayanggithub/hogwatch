@@ -2,6 +2,8 @@
 
 macOS has no fixed swap size. It writes more swap files to the main disk when it needs them. So "no swap left" on a Mac means "the disk is full", and a percentage of swap says nothing. Hogwatch watches the free disk space and the size of the swap.
 
+The panel shows both on one bar: the memory that fits in the RAM, and the swap that is on the disk. Below it you see which apps cause most of it, and a graph over time.
+
 ## Limits
 
 In the settings, for each computer:
