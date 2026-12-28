@@ -2036,6 +2036,10 @@ def serve_panel():
                     jobs_tool("_limit", str(b["queue"]), str(int(b["n"])))
                     data.kept.pop("jobs", None)
                     self.reply(200, {"problem": ""})
+                elif r[0] == "hook" and b["mode"] in ("catch", "watch"):
+                    jobs_tool("hook", b["mode"])
+                    data.kept.pop("jobs", None)
+                    self.reply(200, {"problem": ""})
                 elif r[0] == "settings":
                     settings_of(hosts[b["pc"]], b["key"], int(b["value"]))
                     data.kept.pop("settings", None)

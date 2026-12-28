@@ -167,7 +167,7 @@ def jobs():
     for q, words, why in RULES:
         rules.setdefault((q, why), []).append(" ".join(words))
     return {"jobs": job_list() + OLD, "desktop": True, "limits": limits, "rules": [[q, ", ".join(w), why] for (q, why), w in rules.items()],
-            "hints": HINTS,
+            "hints": HINTS, "hook": "catch", "caught": 14,
             "mac": {"cpu": wave(28, 74), "free": 8.4, "total": 24, "swap": 1.3, "gpu": None},
             "desk": {"cpu": wave(40, 82, 1, 40), "free": 38, "total": 64, "swap": 0, "gpu": {"use": 91, "mem": 16900, "total": 24576}}}
 

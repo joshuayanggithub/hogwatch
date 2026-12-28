@@ -22,7 +22,7 @@ Agents start most builds, simulators and temporary files. While the disk or the 
 
 - It is only a note. The hook deletes nothing, moves nothing and stops nothing.
 - One session gets the note each 5 minutes, so that not all sessions clean at the same time. The same session gets it again after an hour.
-- **Claude Code:** the entry in [Jobs](jobs.md#claude-code-a-trial-that-only-shows-messages) is enough.
+- **Claude Code:** the entry in [Jobs](jobs.md#claude-code-and-codex-heavy-commands-must-use-the-queue) is enough.
 - **Codex:** add this to `~/.codex/hooks.json`. Then open `/hooks` in Codex and trust it: Codex skips a new hook until you do.
 
 ```json

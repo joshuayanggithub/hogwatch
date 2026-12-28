@@ -12,6 +12,7 @@
   hogwatch jobs [--json]                the jobs of the last days, with the reasons
   hogwatch job ID [log|cancel|pause|resume|mac]
                        details, output, stop, or move a waiting job to the Mac
+  hogwatch hook [catch|watch]           catch heavy commands of coding agents, or only watch them
 
 Free the disk of the Mac:
   hogwatch space [--new]                large folders that could go, and if a program uses them
@@ -596,7 +597,7 @@ def panel():
     for j in active + over:              # only what the view needs
         for k in ("from", "root", "sub", "setup", "mirror", "get", "vram", "hurry"):
             j.pop(k, None)
-    return {"jobs": active + over, "desktop": ok, "limits": places, "rules": rules_list(), "hints": hints()[:2000]}
+    return {"jobs": active + over, "desktop": ok, "limits": places, "rules": rules_list(), "hints": hints()[:2000], "hook": mode(), "caught": caught()}
 
 
 def rules_list():
@@ -664,6 +665,106 @@ def hint(event):
             "reason": reason, "seconds": None if background else round(seconds)}
 
 
+# ---- catch heavy commands before they start -----------------------------------------------
+
+# Heavy each time. Other commands (a Python script) are caught after they were slow once.
+HEAVY = tuple(x.split() for x in (
+    "npm run build", "npm run test", "npm test", "npx vite build", "npx vitest", "npx jest", "npx tsc",
+    "npx playwright test", "npx next build", "npx webpack", "npx eslint", "vite build", "vitest", "jest", "tsc",
+    "playwright test", "webpack", "eslint", "pytest", "python -m pytest", "python3 -m pytest", "uv run pytest",
+    "uv run python -m pytest", "tox", "mypy", "ffmpeg", "HandBrakeCLI", "cargo build", "cargo test", "torchrun",
+    "accelerate launch", "deepspeed", "vllm"))
+QUICK = re.compile(r"(^|\s)(--?(version|help|list|showsdks|showBuildSettings|showdestinations|init|dry-run|fix|watch|frames:v|collect-only)|-h|-V|-w|-frames:v|-vframes)([\s=]|$)")   # or it changes the project
+MODE, CAUGHT = STATE + "/hook-mode.txt", STATE + "/caught.jsonl"
+
+
+def mode(new=None):
+    """"catch": heavy commands must use the queue. "watch": the hook only counts them."""
+    if new:
+        with open(MODE, "w") as f:
+            f.write(new)
+    try:
+        with open(MODE) as f:
+            return "watch" if f.read().strip() == "watch" else "catch"
+    except OSError:
+        return "catch"
+
+
+def pieces(text):
+    """[(text, words)] of the simple commands. Text in quotes and here-documents is data, not a command."""
+    text = re.sub(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?(\n\s*\2(?=\s|$)|$)", r"\3", text, flags=re.S)
+    text = re.sub(r"\\\n", " ", text)
+    hidden = []
+    def hide_quote(m):
+        hidden.append(m.group())
+        return f"\0{len(hidden) - 1}\0"
+    text = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\d?>&\d|&>", hide_quote, text)
+    out = []
+    for part in re.split(r"&&|\|\||[;|\n&()]", text):
+        part = re.sub(r"^\s*(?:(?:do|then|else|if|while|until|!|\{)\s+)+", "", part)
+        part = re.sub(r"\0(\d+)\0", lambda m: hidden[int(m.group(1))], part).strip()
+        part = re.sub(r"(\s*(\d?>&\d|&>|\d?>+)\s*[^\s]*)+\s*$", "", part)
+        found = commands(part) if not re.search(r"['\"]", part) else commands(re.sub(r"[;|&()\n]", " ", part))
+        if found:
+            out.append((part, found[0]))
+    return out
+
+
+def catch(event):
+    """What the agent must do in place of this command, or "" if it can start."""
+    text = (event.get("tool_input") or {}).get("command") or ""
+    if mode() == "watch" or re.search(r"\bHOGWATCH=off\b", text):
+        return ""
+    here = event.get("cwd") or HOME
+    while m := re.match(r"\s*cd\s+(\"[^\"$]+\"|'[^']+'|[^\s;&|$]+)\s*(?:&&|;|\n)", text):
+        here, text = os.path.normpath(os.path.join(here, os.path.expanduser(m.group(1).strip("\"'")))), text[m.end():]
+    root = top(here)
+    if not os.path.isdir(root) or (HOME + "/").startswith(root + "/") or root in ("/tmp", "/private/tmp"):
+        return ""
+    slow = {h["name"] for h in hints() if h["queue"] != "mac" and h["seconds"] and h["project"] == os.path.basename(root)}
+    for part, words in pieces(text):
+        line = " ".join(words)
+        if QUICK.search(line):
+            continue
+        build = next((b for b in BUILDS if (line + " ").startswith(b + " ")), None)
+        if not build and not any(words[:len(h)] == h for h in HEAVY) and hide(line)[:60] not in slow:
+            continue
+        queue, _, reason, _ = decide(part, root, all_rules(root)[0])
+        if queue == "here" or (queue == "mac" and not build):
+            continue
+        if queue != "mac":                   # the desktop is off: do not stop the work
+            try:
+                if time.time() - os.path.getmtime(f"{STATE}/now-{DESKTOP.split('@')[-1]}.json") > 240:
+                    continue
+            except OSError:
+                continue
+        key = hashlib.sha256(f"{event.get('session_id')} {part}".encode()).hexdigest()[:16]
+        try:                                 # the same command again: the agent has a reason
+            with open(CAUGHT) as f:
+                if any(c["key"] == key and time.time() - c["t"] < 900 for c in map(json.loads, f.readlines()[-200:])):
+                    continue
+        except (OSError, ValueError):
+            pass
+        with os.fdopen(os.open(CAUGHT, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
+            f.write(json.dumps({"t": time.time(), "key": key, "queue": queue, "name": hide(line)[:60], "project": os.path.basename(root)}) + "\n")
+        why = "builds on the Mac take turns, because several at once fill the memory" if queue == "mac" else f"{reason}, and the Mac is busy"
+        back = "" if queue == "mac" else (" The desktop gets a copy of the project folder without .git and node_modules. Add `--get PATH` after `run` for each "
+                                          "file or folder that you need back, for example `--get dist`.")
+        return (f"Hogwatch did not start this: it belongs in the queue {QUEUES[queue]} ({why}). Write `hogwatch run -- {part}` in place of "
+                f"`{part}`. You get the same output and exit code.{back} It can wait for a free place, so give it a long time limit or run it in "
+                "the background. Must it run here at once, for example because it needs a local server or changes files in the project? "
+                "Then put `HOGWATCH=off` before it.")
+    return ""
+
+
+def caught():
+    try:
+        with open(CAUGHT) as f:
+            return sum(time.time() - json.loads(x)["t"] < 86400 for x in f.readlines()[-2000:])
+    except (OSError, ValueError):
+        return 0
+
+
 def low(session):
     """The note for this agent if disk or swap is low, else "". One session each 5 minutes, so that not
     all of them clean at the same time; the same session again after an hour."""
@@ -691,6 +792,12 @@ def hook():
     if not IS_MAC:
         return
     event = json.load(sys.stdin)
+    if event.get("hook_event_name") == "PreToolUse":
+        no = catch(event)
+        if no:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                     "permissionDecisionReason": no}}))
+        return
     note = low(str(event.get("session_id")))
     if note:
         print(json.dumps({"systemMessage": note.split(" Do this before")[0] + " The agent was told to clean up what it made.",
@@ -703,7 +810,7 @@ def hook():
         f.write(json.dumps(h) + "\n")
     took = "runs in the background" if h["seconds"] is None else f"took {h['seconds']} s"
     where = "wait in the Mac queue, one build at a time" if h["queue"] == "mac" else f"go to {QUEUES[h['queue']]}, because {h['reason']}"
-    print(json.dumps({"systemMessage": f"Hogwatch trial: {h['name']} {took} on the Mac. With the job router it would {where}. Nothing was changed.",
+    print(json.dumps({"systemMessage": f"Hogwatch: {h['name']} {took} on the Mac without the queue. Next time it can {where}.",
                       "suppressOutput": True}))
 
 
@@ -987,6 +1094,10 @@ def main():
         if IS_MAC and a[1] != "mac":
             sys.exit(far(*a).returncode)
         limits(a[1], int(a[2]))
+    elif a in (["hook"], ["hook", "catch"], ["hook", "watch"]):
+        m = mode(a[1] if len(a) == 2 else None)
+        print({"catch": "Heavy commands of coding agents must use the queue.", "watch": "The hook only watches. It stops nothing."}[m],
+              f"Caught in the last 24 hours: {caught()}.")
     elif a[:1] == ["_log"]:
         print_log(a[1])
     elif a[:1] == ["_do"]:

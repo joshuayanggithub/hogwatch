@@ -290,7 +290,7 @@ function drawSettings(d) {
   $('settings').innerHTML = `<div class="pair">`
     + d.computers.map(c => `<section><b>Alerts for ${c.name === 'This Mac' ? 'the Mac' : 'the desktop'}</b>${c.problem ? `<div class="flag">${esc(c.problem)}</div>`
       : LIMIT.filter(([k]) => c.limits[k] != null).map(([k, text, unit, by]) => num(`data-limit="${k}" data-by="${by}" data-pc="${esc(c.name)}"`, +(c.limits[k] / by).toFixed(2), unit, text, by > 1 ? 0.5 : 1)).join('')}</section>`).join('')
-    + `<section><b>Jobs at the same time</b>${jobs ? ['mac', 'cpu', 'gpu'].map(q => jobs.limits[q] == null ? '' : num(`data-queue="${q}" max="16"`, jobs.limits[q], 'jobs', QUEUE[q])).join('') : ''}<button class="more flat" data-app-do="rules">Change the rules for commands</button></section>`
+    + `<section><b>Jobs at the same time</b>${jobs ? ['mac', 'cpu', 'gpu'].map(q => jobs.limits[q] == null ? '' : num(`data-queue="${q}" max="16"`, jobs.limits[q], 'jobs', QUEUE[q])).join('') : ''}${jobs ? `<label class="set"><span>Make Claude and Codex use the queue</span><input type="checkbox" data-hook ${jobs.hook === 'catch' ? 'checked' : ''}></label><div class="lab">${jobs.caught || 0} heavy commands caught in 24 hours</div>` : ''}<button class="more flat" data-app-do="rules">Change the rules for commands</button></section>`
     + (native ? `<section><b>App</b>${check('cpu', 'Show the CPU number in the menu bar')}${check('login', 'Start Hogwatch at login')}<div class="set"><span>Size of the menu bar panel</span><button class="btn" data-app-do="resetsize">Standard size</button></div></section>` : '')
     + `</div><div id="saved" class="lab" role="status">A change is saved at once.</div>`;
 }
@@ -300,6 +300,7 @@ $('settings').addEventListener('change', async e => {
   if (f.dataset.native) { native[f.dataset.native] = f.checked; return tell(f.dataset.native, f.checked); }
   if (f.value === '') return;
   try {
+    if (f.dataset.hook != null) { await post('hook', {mode: f.checked ? 'catch' : 'watch'}); say('Saved.'); return loadJobs(); }
     if (f.dataset.queue) await post('limit', {queue: f.dataset.queue, n: +f.value});
     else await post('settings', {pc: f.dataset.pc, key: f.dataset.limit, value: Math.round(f.value * f.dataset.by)});
     say('Saved.');

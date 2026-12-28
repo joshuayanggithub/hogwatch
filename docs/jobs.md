@@ -12,7 +12,7 @@ hogwatch jobs                                    # jobs of both computers, with 
 hogwatch job 122500-36d8 log|cancel|pause|resume|mac
 ```
 
-A command that does not start with `hogwatch run --` stays where it is. Hogwatch never moves it by itself.
+Hogwatch never moves a command by itself. For coding agents, a [hook](#claude-code-and-codex-heavy-commands-must-use-the-queue) makes sure that they use the queue.
 
 ## How it decides
 
@@ -39,22 +39,30 @@ You can change the numbers in Settings. A project can have its own rules in a fi
 - **Finished:** each command with its start, end and length. Click it for the reason, the rule, the state of both computers at that time, and the output.
 - **Where would a command go?** Type a command. Nothing is started.
 
-Commands without the queue come from the Claude Code hook below. Commands under 20 s, Codex, and your own terminal commands count only if they use the queue.
+Commands without the queue come from the Claude Code hook below. Commands under 20 s, Codex commands and your own terminal commands show only if they used the queue.
 
-## Claude Code: a trial that only shows messages
+## Claude Code and Codex: heavy commands must use the queue
 
-A coding agent does not know about the queue. The hook `claude/hogwatch.sh` looks at each Bash command after it ends. If it took 20 seconds or more and the router would send it to a queue, you see one line, for example:
+A coding agent does not know about the queue. The hook `claude/hogwatch.sh` looks at each shell command before it starts. If it is a heavy build or test, the hook stops it and tells the agent what to write:
 
-> Hogwatch trial: npm run build took 64 s on the Mac. With the job router it would go to Desktop CPU, because web builds and tests run on the desktop. Nothing was changed.
+> Hogwatch did not start this: it belongs in the queue Desktop CPU (…). Write `hogwatch run -- npm run build` in place of `npm run build`.
 
-- The hook stops nothing and changes nothing. It tells the agent something only if the disk or the swap is low: see [Disk and swap](space.md). The Jobs view shows what it found in the last 7 days in orange.
-- Fast commands cost about 0.02 s. Web builds and Xcode builds in the background count too, without a time.
-- To use it, add this to `~/.claude/settings.json`, and the same under `PostToolUseFailure`. `./deploy.sh` copies the script.
+- **Stopped:** web builds and tests, `pytest`, `ffmpeg`, `cargo`, GPU training; and on the Mac queue `xcodebuild`, `swift build` and `swift test`, so that builds take turns. A script such as `python3 fit.py` is stopped after it was slow once (20 s or more) in that project.
+- **Not stopped:** quick commands, `npm install`, `--fix` and `--watch`, a command that uses files outside the project, and all commands for the desktop when it is offline.
+- **A way out:** `HOGWATCH=off npm test` runs here at once. An agent that sends the same command again within 15 minutes also gets it. If the hook itself fails, the command runs as usual.
+- **Switch:** Settings, "Make Claude and Codex use the queue", or `hogwatch hook watch`. Then the hook only counts: slow commands show in orange in the Jobs view.
+- The hook sees the commands that an agent types. It does not see what a script starts, and not your own terminal commands.
+- A command costs 6 ms more, or about 50 ms if its text looks like a build.
+
+`./deploy.sh` copies the script. Add this to `~/.claude/settings.json` (and the `PostToolUse` part again under `PostToolUseFailure`):
 
 ```json
-{"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [
-  {"type": "command", "command": "sh \"$HOME/.claude/hooks/hogwatch.sh\"", "timeout": 10}]}]}}
+{"hooks": {
+  "PreToolUse":  [{"matcher": "Bash", "hooks": [{"type": "command", "command": "sh \"$HOME/.claude/hooks/hogwatch.sh\"", "timeout": 10}]}],
+  "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "sh \"$HOME/.claude/hooks/hogwatch.sh\"", "timeout": 10}]}]}}
 ```
+
+For Codex, put the same two parts in `~/.codex/hooks.json`. **Then open `/hooks` in Codex and trust them**: Codex skips a new hook until you do. Codex does not tell the hook how long a command took, so it learns slow scripts only from Claude Code.
 
 ## Good to know
 

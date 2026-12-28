@@ -11,7 +11,7 @@
 - **Know what "node" is.** Hogwatch shows the script ("vite (node)"), the app that started it, and which coding agent session it belongs to.
 - **Quit and Force quit** on both computers.
 - **Every disk and RAID**, with the actual, usable and free size.
-- **A job router.** `hogwatch run -- npm run build` goes to the best computer, and the Jobs view shows where and why.
+- **A job router.** `hogwatch run -- npm run build` goes to the best computer, and the Jobs view shows where and why. A hook makes Claude Code and Codex use it.
 - **Alerts on the Mac** when something uses too much, keeps growing, or a disk is almost full.
 - **Opens at once.** The panel stays loaded in the background.
 

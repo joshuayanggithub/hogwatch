@@ -73,7 +73,8 @@ Edit the files here and run `./deploy.sh` again. The app loads a new version of 
 | `python3 -I tests/rules.py` | alert rules, with made-up data |
 | `python3 -I tests/route.py` | where commands go, and why |
 | `python3 -I tests/space.py` | the note for a full disk, and `hogwatch move` with made-up files |
-| `python3 -I tests/hook.py` | when the Claude Code hook speaks |
+| `python3 -I tests/hook.py` | which slow commands the hook counts |
+| `python3 -I tests/catch.py` | which commands the hook stops, and which never |
 | `python3 -I tests/storage.py` | storage and RAID detection, with sample data |
 | `python3 -I tests/names.py` | names, origins, sessions, and the removal of secrets (`--fast` leaves out the real measurement) |
 | `python3 -I tests/stop.py` | the stop command, on its own test processes |
