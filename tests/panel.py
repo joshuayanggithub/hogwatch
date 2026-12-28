@@ -52,8 +52,10 @@ def work(which):
             g=page(b,False,'{"pc":"%s","view":"org"}'%D); ok('every disk is visible without a click',g.locator('#places .place').count()>=4 and 'RAIDZ1' in g.locator('#places').inner_text(),g.locator('#places').inner_text().replace('\n',' | ')[:300]); g.click('#places .place >> nth=1'); g.wait_for_timeout(500); ok('a click shows the drives',g.locator('#cards .drive').count()>=5); origins(g,'desk-light')
         if which=='cards':
             g=page(b,True,'{'+CARDS+'}'); g.locator('#cards').screenshot(path=O+'mac-cards-dark.png'); ok('no page errors (cards)',not g.er,g.er)
+            c=g.locator('#cards').inner_text().replace('\n',' | '); ok('Mac: GPU and kinds of cores',bool(re.search(r'GPU cores.*Drawing.*\d+%.*Memory in use.*fast cores.*efficient cores.*Programs.*System.*Load',c)) and g.locator('.cores i').count()>=2,c[:330])
         if which=='desk':
             g=page(b,True,'{"pc":"'+D+'",'+CARDS+'}'); g.screenshot(path=O+'desk-dark.png',full_page=True); ok('no page errors (desktop)',not g.er,g.er)
+            c=g.locator('#cards').inner_text().replace('\n',' | '); ok('desktop: GPU and CPU details',bool(re.search(r'Memory.* of .*Power.*Clock.*MHz.*Processes with GPU memory.*threads.*Waits for the disk',c)),c[:260])
         if which=='jobs':
             c=b.new_context(viewport={'width':1200,'height':800}); g=c.new_page(); g.er=[]; g.on('pageerror',lambda e:g.er.append(str(e)))
             g.goto(U+'?window#jobs'); g.wait_for_selector('#q-gpu',timeout=20000); ok('jobs: three queues',g.locator('.q').count()==3,g.locator('#qs').inner_text().replace('\n',' | '))

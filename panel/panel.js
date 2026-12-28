@@ -133,7 +133,7 @@ function drawTop() {
   $('mem').innerHTML = m.parts.map(([n, mb], i) => row(n, size(mb), colors[i])).join('')
     + row('Free', size(Math.max(0, m.total - used)), '--track')
     + (m.pressure ? row('Pressure', m.pressure) : '')
-    + (now.gpu ? row('GPU memory', size(now.gpu.mem)) : '') + row('Disk free', disk(sum(m.storage.places, p => p.free)));
+    + (now.gpu && !now.gpu.shared ? row('GPU memory', size(now.gpu.mem)) : '') + row('Disk free', disk(sum(m.storage.places, p => p.free)));
   $('swap').innerHTML = swapPart(m, used);
   $('places').innerHTML = placeList(m.storage);
   $('places').hidden = m.storage.places.length < 2;
@@ -420,13 +420,21 @@ function drawCards() {
   if (!d.cores) { $('cards').innerHTML = '<div class="lab">No details: the history service does not answer.</div>'; return; }
   const pair = (n, v, c) => `<div><span>${c ? `<i class="sw" style="background:var(${c})"></i>` : ''}${n}</span><b>${v}</b></div>`;
   const kv = (n, v) => `<div class="kv"><span>${n}</span><b>${v}</b></div>`;
+  const meter = (n, v, all, text) => `<div class="meter"><span>${n}</span>${all ? bar(v, all) : '<i></i>'}<b>${text}</b></div>`;
   const list = [];
-  if (d.gpu) {
-    const mem = now.gpu ? now.gpu.mem : d.gpu.mu, heat = d.temps.find(t => t[0] === 'GPU');
-    const users = now.procs.filter(p => p.gpu > 0).sort((a, b) => b.gpu - a.gpu);
-    list.push(['gpu', 'GPU', percent(d.gpu.u), `<div class="lab">${esc(d.gpu.n)}</div><div class="graph" id="g-gpu"></div><div class="legend">${pair('Memory', size(mem))}${pair('Total', size(d.gpu.mt))}${heat ? pair('Temperature', degrees(heat[1])) : ''}${pair('Power', Math.round(d.gpu.p || 0) + ' W')}</div>`
-      + '<div class="lab" style="margin-top:8px">Processes with GPU memory</div>'
-      + (users.map(p => `<div class="row">${icon(keysOf(p))}<span class="name">${esc(name(p))}</span>${bar(p.gpu, d.gpu.mt)}<span class="r">${size(p.gpu)}</span>${acts(p)}</div>${sheet(p)}`).join('') || '<div>None</div>')]);
+  const g = now.gpu, chip = now.chip;
+  if (g) {
+    const users = now.procs.filter(p => p.gpu > 0).sort((a, b) => b.gpu - a.gpu), have = v => v != null;
+    const watt = g.watt ?? (d.gpu || {}).p, temp = g.temp ?? (d.temps.find(t => t[0] === 'GPU') || [])[1];
+    list.push(['gpu', 'GPU', percent(g.use), `<div class="lab">${esc(g.name)}${g.cores ? `, ${g.cores} GPU cores` : ''}</div><div class="graph" id="g-gpu"></div>`
+      + (g.shared ? meter('Drawing', g.draw, 100, percent(g.draw)) + meter('Geometry', g.tile, 100, percent(g.tile)) + kv('Memory in use', size(g.mem)) + '<div class="lab">The GPU of a Mac has no memory of its own: it uses the RAM. macOS does not say which app uses the GPU.</div>'
+        : meter('Memory', g.mem, g.total, `${size(g.mem)} of ${size(g.total)}`)
+        + (have(watt) ? meter('Power', watt, g.watt_max || 0, `${Math.round(watt)}${g.watt_max ? ` of ${Math.round(g.watt_max)}` : ''} W`) : '')
+        + (have(g.mhz) ? meter('Clock', g.mhz, g.mhz_max || 0, `${Math.round(g.mhz)}${g.mhz_max ? ` of ${Math.round(g.mhz_max)}` : ''} MHz`) : '')
+        + (have(g.fan) ? meter('Fan', g.fan, 100, percent(g.fan)) : '') + (have(temp) ? kv('Temperature', degrees(temp)) : '')
+        + (have(g.enc) ? kv('Video: encode, decode', `${percent(g.enc)} &nbsp; ${percent(g.dec || 0)}`) : '')
+        + '<div class="lab" style="margin-top:8px">Processes with GPU memory</div>'
+        + (users.map(p => `<div class="row">${icon(keysOf(p))}<span class="name">${esc(name(p))}</span>${bar(p.gpu, g.total)}<span class="r">${size(p.gpu)}</span>${acts(p)}</div>${sheet(p)}`).join('') || '<div>None</div>'))]);
   }
   const {places, unused} = now.machine.storage, wrong = places.filter(bad);
   const raw = sum(places, p => p.raw) + sum(unused, d => d.size), usable = sum(places, p => p.used + p.free), used = sum(places, p => p.used);
@@ -439,9 +447,19 @@ function drawCards() {
   list.push(['net', 'Network', `↑ ${speed(d.up)} &nbsp;↓ ${speed(d.down)}`,
     `<div class="graph" id="g-net"></div><div class="legend">${pair('Upload', speed(d.up), '--c2')}${pair('Download', speed(d.down), '--c1')}</div>`]);
   const up = d.uptime, days = Math.floor(up / 86400), hours = Math.floor(up % 86400 / 3600);
-  list.push(['cpu', 'CPU details', `${d.cores.length} cores`,
-    `<div class="lab">Each core</div><div class="cores">${d.cores.map((v, i) => `<i style="height:${v}%" title="Core ${i + 1}: ${v}%"></i>`).join('')}</div>`
-    + kv('Average load: 1, 5, 15 min', now.machine.load.map(x => x.toFixed(1)).join(' &nbsp; ')) + kv('Running for', days ? `${days} day${days > 1 ? 's' : ''} ${hours} h` : `${hours} h`)]);
+  const cores = chip ? chip.cores : d.cores, kinds = chip ? chip.kinds : [], load = now.machine.load, n = cores.length;
+  const group = (label, list, first) => `<div class="kv lab"><span>${label}</span><span>${percent(sum(list, v => v) / (list.length || 1))}</span></div><div class="cores">${list.map((v, i) => `<i style="height:${v}%" title="Core ${first + i + 1}: ${v}%"></i>`).join('')}</div>`;
+  const of = k => cores.filter((_, i) => kinds[i] === k), fast = of('P'), slow = of('E');
+  const top = now.procs.filter(p => p.cpu >= 1).sort((a, b) => b.cpu - a.cpu).slice(0, 5);
+  list.push(['cpu', 'CPU details', `${n} ${chip && chip.real && chip.real < n ? 'threads' : 'cores'}`,
+    (chip ? `<div class="lab">${esc(chip.name)}${chip.real && chip.real < n ? `, ${chip.real} cores, ${n} threads` : ''}</div>` : '')
+    + (fast.length && slow.length ? group(`${fast.length} fast cores`, fast, kinds.indexOf('P')) + group(`${slow.length} efficient cores`, slow, kinds.indexOf('E')) : group('Each core', cores, 0))
+    + (chip ? meter('Programs', chip.user, 100, percent(chip.user)) + meter('System', chip.system, 100, percent(chip.system)) + (chip.kinds.length ? '' : meter('Waits for the disk', chip.wait, 100, percent(chip.wait)))
+      + (chip.mhz ? kv('Fastest core now', (chip.mhz / 1000).toFixed(1) + ' GHz') : '') : '')
+    + kv('Load: 1, 5, 15 min', load.map(x => x.toFixed(1)).join(' &nbsp; '))
+    + `<div class="lab">${load[0] > n ? `⚠ ${Math.round(load[0])} tasks want to run, for ${n} places: about ${(load[0] / n).toFixed(load[0] / n < 10 ? 1 : 0)} times too many.` : `Load below ${n} is good: each task gets a place at once.`}</div>`
+    + (top.length ? '<div class="lab" style="margin-top:8px">Most CPU now (100% is one full core)</div>' + top.map(p => kv(esc(name(p)), percent(p.cpu))).join('') : '')
+    + kv('Running for', days ? `${days} day${days > 1 ? 's' : ''} ${hours} h` : `${hours} h`)]);
   if (d.temps.length) list.push(['temp', 'Temperatures', degrees(d.temps[0][1]),
     `<div class="lab">${esc(d.temps[0][0])}</div><div class="graph" id="g-temp"></div>` + d.temps.map(t => kv(esc(t[0]) + (t[1] >= t[2] ? ' <span class="flag">⚠ hot</span>' : ''), degrees(t[1]))).join('')]);
   document.querySelectorAll('#cards .graph').forEach(g => g.plot && g.plot.destroy());

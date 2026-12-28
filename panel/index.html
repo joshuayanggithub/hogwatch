@@ -54,6 +54,7 @@ input{width:100%;border:1px solid var(--line);border-radius:7px;padding:5px 9px;
 .head{width:100%;border:0;background:none;padding:7px 0;display:flex;justify-content:space-between;text-align:left}
 .head>span:first-child:before{content:"▸";display:inline-block;width:14px;color:var(--ink2)}.head[aria-expanded=true]>span:first-child:before{content:"▾"}
 .in{padding:2px 0 12px}.in .legend{margin-top:8px}.disk{margin-top:14px}.drive{padding-left:2px;color:var(--ink2);font-size:11.5px}.dot.wrong{background:var(--crit)}.chip{border:1px solid var(--line);border-radius:5px;padding:0 5px;font-size:10.5px;color:var(--ink2);white-space:nowrap}.split{display:flex;gap:1px}.split i{border-radius:0!important}.split .free{background:var(--track)}.split .lost{background:repeating-linear-gradient(135deg,var(--track) 0 2px,transparent 2px 5px)}.disk .split{background:none;height:7px;margin:4px 0 2px}.disk .bar{height:6px;margin-top:4px}.bar i.bad{background:var(--crit)}
+.meter{display:grid;grid-template-columns:minmax(76px,auto) minmax(40px,1fr) auto;gap:10px;align-items:center;margin:3px 0}.meter .bar{margin:0;width:auto}
 .cores{display:flex;gap:3px;height:38px;align-items:flex-end;margin:4px 0 8px;border-bottom:1px solid var(--line)}.cores i{flex:1;background:var(--c1);border-radius:3px 3px 0 0;min-height:1px}
 #swap .bar{height:9px;margin:5px 0 3px;background:none}#swap .over{background:var(--c2)}.ends{display:flex;justify-content:space-between;white-space:nowrap}#swap .say{margin-top:3px}
 #say{color:var(--crit)}#say:empty{display:none}

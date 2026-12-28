@@ -958,6 +958,108 @@ def cpu_total(memory):
     return memory.get("last", 0.0)
 
 
+def core_ticks():
+    """[[user, system, idle, other]] for each core, counted since the start of the computer."""
+    if not IS_MAC:
+        with open("/proc/stat") as f:
+            rows = [[int(v) for v in x.split()[1:9]] for x in f if re.match(r"cpu\d", x)]
+        return [[r[0] + r[1], r[2] + r[5] + r[6], r[3], r[4] + r[7]] for r in rows]
+    c = ctypes.CDLL(None)
+    c.mach_host_self.restype = ctypes.c_uint
+    n, size, info = ctypes.c_uint(), ctypes.c_uint(), ctypes.POINTER(ctypes.c_uint)()
+    if c.host_processor_info(c.mach_host_self(), 2, ctypes.byref(n), ctypes.byref(info),
+                             ctypes.byref(size)):
+        return []
+    rows = [[info[i * 4] + info[i * 4 + 3], info[i * 4 + 1], info[i * 4 + 2], 0]
+            for i in range(n.value)]
+    c.vm_deallocate(ctypes.c_uint.in_dll(c, "mach_task_self_"),
+                    ctypes.cast(info, ctypes.c_void_p), ctypes.c_size_t(size.value * 4))
+    return rows
+
+
+def cpu_info():
+    """The parts that do not change: model, and the kind of each core (Mac only)."""
+    if IS_MAC:
+        name = run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
+        tree = run(["ioreg", "-p", "IODeviceTree", "-l", "-w", "0"])
+        kinds = {}
+        for block in tree.split("+-o ")[1:]:
+            k = re.search(r'"cluster-type" = <"(\w)">', block)
+            i = re.search(r'"logical-cpu-id" = (\d+)', block)
+            if k and i:
+                kinds[int(i.group(1))] = k.group(1)
+        return {"name": name, "kinds": [kinds.get(i, "") for i in range(os.cpu_count())]}
+    with open("/proc/cpuinfo") as f:
+        text = f.read()
+    real = len({tuple(re.findall(r"(?:physical|core) id\s*: (\d+)", x))
+                for x in text.strip().split("\n\n")})
+    name = re.search(r"model name\s*: (.+)", text)
+    return {"name": re.sub(r" \d+-Core Processor", "", name.group(1)) if name else "",
+            "kinds": [], "real": real}
+
+
+def cpu_detail(memory):
+    """What the CPU did since the last call with this memory: each core and each kind of work."""
+    if "info" not in memory:
+        memory.update(info=cpu_info(), ticks=core_ticks())
+        time.sleep(0.5)
+    old, new = memory["ticks"], core_ticks()
+    if new == old or len(new) != len(old):
+        return memory.get("detail")
+    memory["ticks"], cores, kinds = new, [], [0, 0, 0, 0]
+    for a, b in zip(old, new):
+        d = [(y - x) % 2**32 for x, y in zip(a, b)]
+        cores.append(round(100 - 100 * d[2] / (sum(d) or 1)))
+        kinds = [x + y for x, y in zip(kinds, d)]
+    share = [round(100 * k / (sum(kinds) or 1), 1) for k in kinds]
+    out = dict(memory["info"], cores=cores, user=share[0], system=share[1], wait=share[3])
+    if not IS_MAC:
+        mhz = []
+        for i in range(len(cores)):
+            try:
+                with open(f"/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq") as f:
+                    mhz.append(int(f.read()) / 1000)
+            except (OSError, ValueError):
+                pass
+        if mhz:
+            out["mhz"] = round(max(mhz))
+    memory["detail"] = out
+    return out
+
+
+GPU_KEYS = ("name", "use", "mem", "total", "temp", "watt", "watt_max", "mhz", "mhz_max",
+            "fan", "enc", "dec")
+
+
+def gpu_now():
+    """The GPU of this computer, or None. No administrator rights are necessary."""
+    if IS_MAC:                             # the GPU of a Mac has no memory of its own
+        text = run(["ioreg", "-r", "-d", "1", "-c", "IOAccelerator", "-w", "0"])
+        v = {k: int(n) for k, n in re.findall(r'"([^"]+)"=(\d+)', text)}
+        if "Device Utilization %" not in v:
+            return None
+        name, cores = (re.search(rf'"{k}" = "?([^"\n]+)', text)
+                       for k in ("model", "gpu-core-count"))
+        return {"name": name.group(1) if name else "GPU", "use": v["Device Utilization %"],
+                "mem": v.get("In use system memory", 0) / 1048576, "shared": True,
+                "cores": int(cores.group(1)) if cores else 0,
+                "draw": v.get("Renderer Utilization %", 0), "tile": v.get("Tiler Utilization %", 0)}
+    try:
+        line = run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,"
+                    "temperature.gpu,power.draw,power.limit,clocks.gr,clocks.max.gr,fan.speed,"
+                    "utilization.encoder,utilization.decoder",
+                    "--format=csv,noheader,nounits"]).split("\n")[0].split(", ")
+        out = {"name": line[0].replace("NVIDIA ", "")}
+        for k, v in zip(GPU_KEYS[1:], line[1:]):
+            try:
+                out[k] = float(v)
+            except ValueError:             # "[N/A]": this GPU does not have the value
+                pass
+        return out if "use" in out and "total" in out else None
+    except (OSError, IndexError):
+        return None
+
+
 def machine():
     """Memory parts, storage and load of this computer (quick to read)."""
     if IS_MAC:
@@ -1266,7 +1368,36 @@ def storage_alerts(last):
             log_alert(f"RAID {p['name']} is {p['state']}. {bad}")
 
 
-CPU_MEMORY = {}
+CPU_MEMORY, CHIP_MEMORY = {}, {}
+GPU_PAST = os.path.join(LOGDIR, "gpu-history.txt")   # Mac only: Beszel has no GPU data for a Mac
+
+
+def remember_gpu(gpu):
+    """One line a minute: time and GPU use. Lines older than 31 days go away."""
+    if not IS_MAC or not gpu:
+        return
+    with open(GPU_PAST, "a") as f:
+        f.write(f"{time.time():.0f} {gpu['use']:.0f}\n")
+    if os.path.getsize(GPU_PAST) > 1e6:
+        old = time.time() - 31 * 86400
+        with open(GPU_PAST) as f:
+            keep = [x for x in f if float(x.split()[0]) > old]
+        with open(GPU_PAST, "w") as f:
+            f.writelines(keep[-45000:])
+
+
+def past_gpu(times, step):
+    """The mean GPU use for each time of the graph, or None."""
+    try:
+        with open(GPU_PAST) as f:
+            rows = [tuple(map(float, x.split())) for x in f if x.count(" ") == 1]
+    except (OSError, ValueError):
+        return [None] * len(times)
+    bins = {}
+    for t, v in rows:
+        bins.setdefault(int(t // step), []).append(v)
+    found = [bins.get(int(t // step)) for t in times]
+    return [sum(x) / len(x) if x else None for x in found]
 
 
 def squeezed(procs):
@@ -1310,7 +1441,8 @@ def save_now(procs, swap, starts):
                      + [r for r in rows if not r["main"]][:8]})
     free = (float(run(["sysctl", "-n", "kern.memorystatus_level"]) or 0) if IS_MAC
             else swap["free_percent"])
-    cfg, icons, gpu = load_config(), {}, None
+    cfg, icons, gpu = load_config(), {}, gpu_now()
+    remember_gpu(gpu)
     if IS_MAC:
         for pr in procs.values():
             m = re.match(r"(/.*?/([^/]+)\.app)/", pr["path"])
@@ -1322,14 +1454,9 @@ def save_now(procs, swap, starts):
         icons["_exec"] = "/bin/ls"         # the icon of a program with no app
     else:
         icons = linux_icons(procs)
-        try:
-            g = run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total",
-                     "--format=csv,noheader,nounits"]).split("\n")[0].split(",")
-            gpu = {"use": float(g[0]), "mem": float(g[1]), "total": float(g[2])}
-        except (OSError, ValueError, IndexError):
-            pass
     write_json(NOW, {"t": time.time(), "swap": swap, "free": free,
                      "cpu": cpu_total(CPU_MEMORY), "machine": machine(), "gpu": gpu,
+                     "chip": cpu_detail(CHIP_MEMORY),
                      "icons": icons, "all": [item(p) for p in procs.values()],
                      "limits": {"proc": cfg["proc_mem_mb"], "app": cfg["app_mem_mb"],
                                 "swap": cfg["swap_used_gb"] * 1024 if IS_MAC else 0,
@@ -1570,7 +1697,7 @@ class Data:
     """The data for the panel. Each value is kept for a short time."""
 
     def __init__(self):
-        self.kept, self.locks, self.cpu, self.token = {}, {}, {}, None
+        self.kept, self.locks, self.cpu, self.chip, self.token = {}, {}, {}, {}, None
         self.guard = threading.Lock()
 
     def keep(self, key, seconds, make):
@@ -1590,7 +1717,8 @@ class Data:
             for x in run(["ps", "-Ao", "pid=,pcpu="]).splitlines():
                 p = x.split()
                 pids[int(p[0])] = float(p[1])
-            return {"cpu": cpu_total(self.cpu), "pids": pids, "machine": machine()}
+            return {"cpu": cpu_total(self.cpu), "pids": pids, "machine": machine(),
+                    "gpu": gpu_now(), "chip": cpu_detail(self.chip)}
         try:
             procs = desktop_get(host, "processlist")["data"]
             return {"cpu": desktop_get(host, "quicklook")["cpu"],
@@ -1629,7 +1757,8 @@ class Data:
             procs = [dict(p, cpu=live["pids"][p["pid"]]) for p in procs
                      if p["pid"] in live["pids"]]
         lim = d["limits"]
-        out.update(t=d["t"], cpu=live.get("cpu", d["cpu"]), swap=d["swap"]["used"], gpu=d["gpu"],
+        out.update(t=d["t"], cpu=live.get("cpu", d["cpu"]), swap=d["swap"]["used"],
+                   gpu=live.get("gpu", d["gpu"]), chip=live.get("chip", d.get("chip")),
                    machine=live.get("machine", d["machine"]), limits=lim, procs=procs,
                    icons=sorted(self.icon_map(name)), alerts=self.alerts(host), squeezed=d.get("squeezed", []),
                    details=self.keep(("details", name), 45, lambda: self.details(name)))
@@ -1720,6 +1849,8 @@ class Data:
                          ("write", io[1]), ("up", net[0]), ("down", net[1]),
                          ("temp", heat[0][1] if heat else None), ("swap", st.get("su", 0))):
                 out[k].append(v)
+        if IS_MAC and name == "This Mac":
+            out["gpu"] = past_gpu(out["t"], step)
         return {"from": time.time() - seconds, "to": time.time(), **out}
 
     def details(self, name):

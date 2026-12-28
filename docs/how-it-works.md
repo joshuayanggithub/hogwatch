@@ -36,6 +36,8 @@ The app loads the panel page one time, when it starts, and keeps it. A click onl
 | [uPlot](https://github.com/leeoniya/uPlot) 1.6.32 | `panel/` | graphs (MIT, `panel/uPlot-LICENSE`) |
 | [Simple Icons](https://simpleicons.org) 16.41.0 | `panel/icons.js` | logos of command-line programs (CC0, `panel/simple-icons-LICENSE`; made by `tools/simple-icons.py`) |
 
+The values of the GPU come from `ioreg` on a Mac and from `nvidia-smi` on Linux; the values of each core come from the kernel counters. macOS gives GPU power, clock and the GPU use of each app only to an administrator, so Hogwatch does not show them. Beszel has no GPU history of a Mac: Hogwatch keeps it in one small text file.
+
 The daemon measures all processes once a minute. One measurement can take 25 s on a loaded Mac, so the panel never waits for one: it shows the saved data and asks only for new CPU numbers.
 
 ## Names and origins
